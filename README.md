@@ -8,9 +8,9 @@ A small **Postgres-flavoured storage engine** in plain Node.js: heap pages, tupl
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Runtime dependencies](https://img.shields.io/badge/runtime_dependencies-0-3B82F6?style=for-the-badge)](#-how-it-works)
-[![Tests](https://img.shields.io/badge/tests-25_passing-22D3A6?style=for-the-badge)](#-tests)
+[![Tests](https://img.shields.io/badge/tests-30_passing-22D3A6?style=for-the-badge)](#-tests)
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge)](LICENSE)
-[![Status](https://img.shields.io/badge/status-slice_5-FBBF24?style=for-the-badge)](#-scope-and-limits)
+[![Status](https://img.shields.io/badge/status-slice_6-FBBF24?style=for-the-badge)](#-scope-and-limits)
 
 [**Demo**](#-the-one-command-demo) · [**API**](#-api) · [**How it works**](#-how-it-works) · [**Limits**](#-scope-and-limits)
 
@@ -101,7 +101,7 @@ SQL subset: `CREATE TABLE (INT|TEXT|BOOL, PRIMARY KEY)`, `INSERT ... VALUES`, `U
 - **Tuples, not rows.** Every write appends a tuple `{table, xmin, xmax, values}`. A tuple is visible to a snapshot with `xid` when `xmin` committed and `xmin < xid` and `xmax` is `0`, `>= xid`, or belongs to a transaction not yet committed at snapshot time. The newest visible version of a primary key is the row.
 - **Snapshots capture the committed set.** A snapshot copies the set of committed xids at open, so a commit *after* it opens cannot leak into it — that is snapshot isolation, not "read the current list".
 - **First-committer-wins.** Each write records the `xmin` of the version it was based on. At commit, if another committed transaction produced a newer version of that key, commit throws `WRITE_CONFLICT`.
-- **WAL before heap.** Commit appends one JSON line per transaction (`{lsn, xid, commit, ops}`), fsyncs it, then flushes heap pages and `meta.json`. A crash before the WAL fsync leaves nothing; a crash after leaves the whole transaction.
+- **WAL before heap.** Commit appends one framed JSON line per transaction — `{lsn, len, crc, payload: {xid, commit, ops}}`, where `len` is the payload byte length and `crc` is a CRC32 over the payload bytes — fsyncs it, then flushes heap pages and `meta.json`. A crash before the WAL fsync leaves nothing; a crash after leaves the whole transaction. Replay stops at the first incomplete, unparseable, wrong-length or CRC-failing frame (a torn tail from a crash mid-append) and truncates the segment back to the last whole frame, so the next append starts on a boundary. Identical ops produce identical WAL bytes (no timestamps, fixed key order).
 - **Index pages (slice 5).** Each flush also rewrites `index-<table>.pages`: page 0 is a header (`format: pgmvcc-index-v1`, table, pk, `appliedLsn`, counts, sha256 of the data pages), then sorted key entries with their version chains, zero-padded to whole pages so identical ops give identical bytes. A reopen loads it when the digest and `appliedLsn` match; otherwise (corrupt, truncated, stale, missing) the index is rebuilt from the heap.
 - **Idempotent replay.** On open, records with `lsn <= appliedLsn` are skipped, and an insert/update whose `(xid, values)` is already on the heap is not applied twice — so a crash between the heap flush and the meta write cannot duplicate a row.
 
@@ -138,14 +138,20 @@ npm test        # node --test test/*.test.mjs → 10 passing
 | `slice 5: a corrupted index page is detected and the index is rebuilt from the heap` | flipped byte → `source: 'rebuilt'`, right rows, next flush writes a clean image again |
 | `slice 5: a truncated index page falls back to a rebuild and still returns the right rows` | truncated and zero-length files → rebuild, correct rows, no crash |
 | `slice 5: the persisted index reflects updates, deletes and vacuum after a reopen` | tombstones kept as entries until vacuum, `source: 'disk'`, rows match pre-close |
+| `slice 6: WAL records are framed with LSN, byte length and a CRC32 over the payload` | every line carries `lsn`, `len`, `crc`; `len` equals the payload byte length and the CRC matches |
+| `slice 6: the WAL bytes are deterministic across two identical runs` | two fresh databases fed the same ops produce byte-identical `wal.log` |
+| `slice 6: a torn tail (half-written last record) is dropped on replay and the segment is truncated to the last valid frame` | valid frame applies, half frame dropped, segment trimmed to the last whole frame, next LSN continues without a gap |
+| `slice 6: a corrupted payload is caught by the CRC and replay stops before it` | a payload value flipped without fixing the CRC is rejected and truncated away |
+| `slice 6: opening a WAL-only suffix replays it without rewriting heap.pages` | after a checkpoint + one WAL-only insert, `open()` leaves `heap.pages` byte-identical |
 
 ## 🚧 Scope and limits
 
-Honest list for **slice 5** — each of these is a real gap, not a TODO we claim is done:
+Honest list for **slice 6** — each of these is a real gap, not a TODO we claim is done:
 
 - **Primary-key index exists (slice 4/5), with real gaps.** A sorted key map over the primary key answers `WHERE pk <op> lit [AND ...]` with `=`, `!=`, `<`, `<=`, `>`, `>=`; the index only narrows the keys visited, and each candidate version is still filtered by the same snapshot visibility and newest-visible-version rule as the heap scan, so an old snapshot never sees a dirty or too-new entry and a multi-version key is returned once. `explain()` reports `index` vs `seq`. Since slice 5 the map is **persisted** as `index-<table>.pages`: page 0 is a JSON header (format `pgmvcc-index-v1`, table, pk, `appliedLsn`, key/version counts, sha256 of the data pages), the data pages hold sorted key entries with version chains, and the bytes are **deterministic** for identical ops (no timestamps, stable key order, zero-padded pages). A reopen loads the image when the format, page count, digest and `appliedLsn` all match; a corrupted, truncated or stale file is detected and the index is **rebuilt from the heap** (`indexStats().source` says which). Still missing: **no secondary indexes** (non-PK `WHERE` is a full heap scan), the image is a **full rewrite** on every flush (not an incremental page write, not WAL-logged), it is a sorted map rather than a B-tree page, and `UPDATE`/`DELETE` still match a single equality predicate.
 - **`DELETE` + vacuum exist (slice 2)** — `DELETE` sets `xmax`; `vacuum()` drops superseded versions whose `xmax` is below the oldest live snapshot (0 while a snapshot is open, drops after it closes; idempotent; the newest version / tombstone always survives; a row created and deleted in one transaction leaves no version). Still missing: **no automatic vacuum** (the caller runs it), no free-space map, and `vacuum()` rewrites the whole heap file.
-- **WAL checkpoint/truncate exists (slice 3), with real gaps.** `checkpoint()` flushes the heap + meta, records `checkpointLsn = appliedLsn`, truncates `wal.log` to 0 bytes and fsyncs; a restart replays only records with `lsn > checkpointLsn` (none once truncated), so replay is idempotent and yields zero ops on a fully-checkpointed log. Open snapshots are unaffected because the heap keeps every version. Still missing: **the caller must run `checkpoint()`** (no background checkpointer, no WAL size trigger), **no free-space map**, **the heap is rewritten in full** on checkpoint/vacuum, and the log is a single segment — no archives, no replication, no byte-deterministic log format, and still **not wire-compatible** with Postgres.
+- **WAL checkpoint/truncate exists (slice 3), with real gaps.** `checkpoint()` flushes the heap + meta, records `checkpointLsn = appliedLsn`, truncates `wal.log` to 0 bytes and fsyncs; a restart replays only records with `lsn > checkpointLsn` (none once truncated), so replay is idempotent and yields zero ops on a fully-checkpointed log. Open snapshots are unaffected because the heap keeps every version. Still missing: **the caller must run `checkpoint()`** (no background checkpointer, no WAL size trigger), **no free-space map**, **the heap is rewritten in full** on checkpoint/vacuum, and the log is a single segment — no archives, no replication, and still **not wire-compatible** with Postgres.
+- **Framed, deterministic WAL exists (slice 6), with real gaps.** Each record is `{lsn, len, crc, payload}` with a CRC32 over the payload; replay stops at the first incomplete or CRC-failing frame and truncates the segment to the last whole frame; identical ops give identical bytes. Still missing: **no byte offset/segment file per LSN** (one flat segment), **no group commit or batched fsync**, **no checksums on heap pages or on the index header's own bytes beyond the sha256 it stores**, replay is still a full scan of the remaining segment, and the WAL is not wire-compatible with Postgres.
 - **One writer at a time in practice.** Write conflicts are detected at commit, but there is no lock manager, no serializable isolation, and no predicate locking.
 - **No type coercion or constraint checks** beyond the three column types; a bad `INSERT` is a parse error, not a typed error.
 - **`UPDATE`/`DELETE` match on one equality predicate only**; no `AND`/`OR`/ranges, no joins, no aggregates, no `ORDER BY`.
@@ -161,7 +167,8 @@ Honest list for **slice 5** — each of these is a real gap, not a TODO we claim
 3. **slice 3 (done):** `checkpoint()` flushes heap + meta, records `checkpointLsn`, truncates `wal.log`; restart replays only the suffix; crash mid-sequence matches a clean run; open snapshots keep their versions; 15 tests.
 4. **slice 4 (done):** sorted primary-key index with range predicates (`=`, `<`, `<=`, `>`, `>=`, `AND`), snapshot visibility shared with the heap scan, `explain()`; 20 tests.
 5. **slice 5 (done):** the index is persisted as a deterministic page image (`index-<table>.pages`, header + sha256 digest + `appliedLsn`), loaded on reopen, rebuilt from the heap on corruption/truncation/staleness; 25 tests.
-6. **slice 6:** byte-deterministic WAL log; secondary indexes; incremental index page writes.
+6. **slice 6 (done):** framed, byte-deterministic WAL records (`lsn`, `len`, CRC32, payload); a torn tail or CRC failure is detected and truncated to the last whole frame; 30 tests.
+7. **slice 7:** secondary indexes; incremental index page writes; heap page checksums.
 
 ## 📄 License
 

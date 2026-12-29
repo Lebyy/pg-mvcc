@@ -13,13 +13,31 @@
 
 import {
   closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
-  readSync, writeFileSync, writeSync, ftruncateSync, statSync,
+  readSync, writeFileSync, writeSync, ftruncateSync, statSync, truncateSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 export const PAGE_SIZE = 4096;
 export const INDEX_FORMAT = 'pgmvcc-index-v1';
+export const WAL_FORMAT = 'pgmvcc-wal-v1';
+
+// CRC32 (IEEE) over the UTF-8 payload bytes: catches a torn or corrupted tail.
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+export function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
 
 const TYPES = { INT: 'int', INTEGER: 'int', TEXT: 'text', BOOL: 'bool', BOOLEAN: 'bool' };
 
@@ -445,18 +463,42 @@ export class Database {
     }
   }
 
+  // A WAL line is a framed record: {"lsn":N,"len":bytes,"crc":"hex","payload":{xid,commit,ops}}.
+  // Replay stops at the first frame that is incomplete, fails to parse, has the
+  // wrong payload length, or fails its CRC32 — a crash mid-append leaves
+  // exactly such a tail — and the segment is truncated back to the last whole
+  // frame so the next append starts on a boundary. Legacy unframed lines
+  // (plain {lsn, xid, commit, ops}) are still accepted.
   _replayWal() {
-    const lines = readFileSync(this.walPath, 'utf8').split('\n').filter(Boolean);
-    for (const line of lines) {
-      const rec = JSON.parse(line);
-      if (rec.lsn <= this.appliedLsn) continue;
-      if (!rec.commit) continue; // uncommitted transaction: dropped on crash
-      for (const op of rec.ops) this._applyOp(op);
-      this.committed.add(rec.xid);
+    const buf = readFileSync(this.walPath);
+    let offset = 0;
+    let valid = 0;
+    while (offset < buf.length) {
+      const nl = buf.indexOf(0x0a, offset);
+      if (nl < 0) break; // partial last line
+      const lineBuf = buf.subarray(offset, nl);
+      const line = lineBuf.toString('utf8');
+      let rec;
+      try { rec = JSON.parse(line); } catch { break; }
+      let payload = rec;
+      if (rec.payload !== undefined) {
+        const text = JSON.stringify(rec.payload);
+        if (rec.len !== Buffer.byteLength(text, 'utf8')) break;
+        if (crc32(Buffer.from(text, 'utf8')).toString(16).padStart(8, '0') !== rec.crc) break;
+        payload = rec.payload;
+      }
+      if (payload.lsn === undefined) payload = { ...payload, lsn: rec.lsn };
+      if (rec.lsn <= this.appliedLsn) { offset = nl + 1; valid = offset; continue; }
+      if (!payload.commit) { offset = nl + 1; valid = offset; continue; }
+      for (const op of payload.ops) this._applyOp(op);
+      this.committed.add(payload.xid);
       this.appliedLsn = rec.lsn;
       this.nextLsn = Math.max(this.nextLsn, rec.lsn + 1);
-      this.nextXid = Math.max(this.nextXid, rec.xid + 1);
+      this.nextXid = Math.max(this.nextXid, payload.xid + 1);
+      offset = nl + 1;
+      valid = offset;
     }
+    if (valid < buf.length) truncateSync(this.walPath, valid);
     this._writeMeta();
   }
 
@@ -530,7 +572,14 @@ export class Database {
   }
 
   _appendWal(rec) {
-    writeSync(this.walFd, JSON.stringify(rec) + '\n', null, 'utf8');
+    const payload = { xid: rec.xid, commit: rec.commit, ops: rec.ops };
+    const text = JSON.stringify(payload);
+    const frame = {
+      lsn: rec.lsn, len: Buffer.byteLength(text, 'utf8'),
+      crc: crc32(Buffer.from(text, 'utf8')).toString(16).padStart(8, '0'),
+      payload,
+    };
+    writeSync(this.walFd, JSON.stringify(frame) + '\n', null, 'utf8');
     fsyncSync(this.walFd);
   }
 

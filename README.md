@@ -8,9 +8,9 @@ A small **Postgres-flavoured storage engine** in plain Node.js: heap pages, tupl
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Runtime dependencies](https://img.shields.io/badge/runtime_dependencies-0-3B82F6?style=for-the-badge)](#-how-it-works)
-[![Tests](https://img.shields.io/badge/tests-5_passing-22D3A6?style=for-the-badge)](#-tests)
+[![Tests](https://img.shields.io/badge/tests-10_passing-22D3A6?style=for-the-badge)](#-tests)
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge)](LICENSE)
-[![Status](https://img.shields.io/badge/status-slice_1-FBBF24?style=for-the-badge)](#-scope-and-limits)
+[![Status](https://img.shields.io/badge/status-slice_2-FBBF24?style=for-the-badge)](#-scope-and-limits)
 
 [**Demo**](#-the-one-command-demo) · [**API**](#-api) · [**How it works**](#-how-it-works) · [**Limits**](#-scope-and-limits)
 
@@ -82,6 +82,8 @@ recovered.query('SELECT * FROM accounts');
 | `db.transaction()` | `tx.exec(sql)`, `tx.commit()` (throws `WRITE_CONFLICT`), `tx.rollback()` |
 | `db.snapshot()` | a read view pinned at the current xid; `query(sql)` on it |
 | `db.versions(table, pk)` | the version chain for one row, oldest first (`xmin`, `xmax`, `values`) |
+| `db.vacuum()` | drop superseded versions no live snapshot can see; returns the count dropped (idempotent) |
+| `db.oldestLiveXid()` | the xid below which vacuum never drops |
 | `db.crash()` | drop in-memory state, reopen from heap + WAL, return the new handle |
 | `db.close()` | fsync and close the file handles |
 
@@ -100,7 +102,7 @@ SQL subset: `CREATE TABLE (INT|TEXT|BOOL, PRIMARY KEY)`, `INSERT ... VALUES`, `U
 ## 🧪 Tests
 
 ```bash
-npm test        # node --test test/*.test.mjs → 5 passing
+npm test        # node --test test/*.test.mjs → 10 passing
 ```
 
 | Test | What it pins |
@@ -110,18 +112,23 @@ npm test        # node --test test/*.test.mjs → 5 passing
 | `slice 1: first-committer-wins — a concurrent update to the same row is a write conflict` | `t2.commit()` throws `WRITE_CONFLICT`; `t1`'s value survives |
 | `slice 1: rollback leaves no row behind` | uncommitted insert is gone |
 | `slice 1: crash mid-transaction recovers committed rows and drops uncommitted ones` | crash recovery + idempotent reopen |
+| `slice 2: a row deleted while a snapshot is open stays visible to that snapshot` | `DELETE` sets `xmax`; open snapshot keeps the row |
+| `slice 2: GC drops only versions below the oldest live snapshot` | `vacuum()` = 0 while a snapshot pins the old version, 1 after it closes |
+| `slice 2: re-running vacuum is idempotent` | second `vacuum()` returns 0 and the chain is byte-identical |
+| `slice 2: a row created and deleted in the same transaction leaves no version` | net-zero txn leaves no tuple and no replayable insert |
+| `slice 2: versions() after GC returns the surviving chain with the deleted version xmax set` | tombstone survives; superseded version dropped |
 
 ## 🚧 Scope and limits
 
 Honest list for **slice 1** — each of these is a real gap, not a TODO we claim is done:
 
 - **No indexes.** `WHERE` is a full scan over the table's tuples. Slice 3 adds a versioned key index.
-- **No `DELETE` GC / vacuum.** `DELETE` sets `xmax`, but old versions are never reclaimed; the version chain grows forever. Slice 2.
+- **`DELETE` + vacuum exist (slice 2)** — `DELETE` sets `xmax`; `vacuum()` drops superseded versions whose `xmax` is below the oldest live snapshot (0 while a snapshot is open, drops after it closes; idempotent; the newest version / tombstone always survives; a row created and deleted in one transaction leaves no version). Still missing: **no automatic vacuum** (the caller runs it), no free-space map, and `vacuum()` rewrites the whole heap file.
 - **No WAL checkpoint/truncate.** The log grows without bound; every open replays from `lsn 0` (skipping applied ones). Slice 3.
 - **One writer at a time in practice.** Write conflicts are detected at commit, but there is no lock manager, no serializable isolation, and no predicate locking.
 - **No type coercion or constraint checks** beyond the three column types; a bad `INSERT` is a parse error, not a typed error.
 - **`UPDATE`/`DELETE` match on one equality predicate only**; no `AND`/`OR`/ranges, no joins, no aggregates, no `ORDER BY`.
-- **Heap pages are rewritten in full on every commit** — fine for the fixtures here, not a real page manager with a free-space map.
+- **Heap pages are rewritten in full on every commit and on every vacuum** — fine for the fixtures here, not a real page manager with a free-space map.
 - **A crash is simulated by closing the handles**, not by a separate process being killed; the WAL path is exercised on reopen, and the uncommitted tuple only ever lived in memory.
 - **`close()` is not crash-safe** in the sense that a real `kill -9` would also drop the OS page cache; fsync is called, so the data on disk is what a replay would read.
 - **Not Postgres.** `pg-mvcc` is a Postgres-*flavoured* model (tuple `xmin`/`xmax`, snapshot visibility) with a tiny SQL surface; it is not wire-compatible and does not speak the protocol.
@@ -129,7 +136,7 @@ Honest list for **slice 1** — each of these is a real gap, not a TODO we claim
 ## 🗺️ Roadmap
 
 1. **slice 1 (done):** heap pages + tuple headers, snapshots, first-committer-wins, WAL + replay, `crash()`, SQL subset, 5 tests.
-2. **slice 2:** `DELETE` + vacuum/GC that does not break a live snapshot; `xmax` by delete; GC drops only versions below the oldest live snapshot.
+2. **slice 2 (done):** `DELETE` sets `xmax`; `vacuum()` GCs only versions below the oldest live snapshot, idempotent, tombstones survive, net-zero transactions leave no version; 10 tests.
 3. **slice 3:** WAL checkpoint/truncate + byte-deterministic log; range predicates and a versioned key index whose scan respects snapshot visibility.
 
 ## 📄 License

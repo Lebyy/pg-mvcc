@@ -73,6 +73,7 @@ class Snapshot {
     // visible through this snapshot even though the tuple list is shared
     this.committed = committed ? new Set(committed) : new Set(db.committed);
     this._closed = false;
+    this.db.liveSnapshots.add(this);
   }
   // visible versions of every row in a table, newest version per primary key
   _rows(table, where) {
@@ -114,7 +115,10 @@ class Snapshot {
       return row;
     });
   }
-  close() { this._closed = true; }
+  close() {
+    this._closed = true;
+    this.db.liveSnapshots.delete(this);
+  }
 }
 
 class Transaction {
@@ -168,6 +172,15 @@ class Transaction {
     }
     if (st.kind === 'delete') {
       for (const t of findVisible(st.where)) {
+        if (t.xmin === this.xid) {
+          // created and deleted in this same transaction: no version at all,
+          // and the insert op must not be replayed
+          tbl.tuples = tbl.tuples.filter((u) => u !== t);
+          this.ops = this.ops.filter((op) => !(op.kind === 'insert' && op.table === st.table
+            && JSON.stringify(op.values) === JSON.stringify(t.values)));
+          if (pk >= 0) this.writes.delete(`${st.table}\u0000${t.values[pk]}`);
+          continue;
+        }
         t.xmax = this.xid;
         this.ops.push({ kind: 'delete', table: st.table, where: st.where, oldXmin: t.xmin });
         if (pk >= 0) this.writes.set(`${st.table}\u0000${t.values[pk]}`, { base: t.xmin });
@@ -180,7 +193,8 @@ class Transaction {
     // read-your-own-writes, plus versions committed before us; an xmax set by
     // a still-uncommitted transaction does not hide the row from us (that is
     // the concurrent-update case first-committer-wins resolves at commit)
-    return (t.xmin === this.xid || this.db.committed.has(t.xmin)) && t.xmin < this.xid
+    return (t.xmin === this.xid || this.db.committed.has(t.xmin))
+      && (t.xmin === this.xid || t.xmin < this.xid)
       && (t.xmax === 0 || t.xmax >= this.xid || t.xmax === this.xid
         || !this.db.committed.has(t.xmax));
   }
@@ -224,6 +238,7 @@ export class Database {
     this.nextPage = 0;
     this.appliedLsn = 0;
     this.committed = new Set(); // xids of committed transactions
+    this.liveSnapshots = new Set(); // snapshots that pin a read xid for vacuum()
     this.walFd = null;
     this.heapFd = null;
     this._open = false;
@@ -387,6 +402,49 @@ export class Database {
         xmin: t.xmin, xmax: t.xmax,
         values: Object.fromEntries(tbl.columns.map((c, i) => [c.name, t.values[i]])),
       }));
+  }
+
+  // The xid below which no live snapshot can see: the smallest open snapshot
+  // xid, or nextXid when nothing is open. Vacuum never drops a version whose
+  // xmax is at or above this boundary.
+  oldestLiveXid() {
+    let oldest = this.nextXid;
+    for (const snap of this.liveSnapshots) if (snap.xid < oldest) oldest = snap.xid;
+    return oldest;
+  }
+
+  // Drop superseded versions no live snapshot can see. For each primary key
+  // the newest version (the current row, or its tombstone) always survives;
+  // older versions go once their xmax is below the oldest live xid. Returns
+  // the number of versions dropped. Idempotent: a second call drops 0.
+  vacuum() {
+    const boundary = this.oldestLiveXid();
+    let dropped = 0;
+    for (const [table, tbl] of this.tables) {
+      const pk = tbl.columns.findIndex((c) => c.pk);
+      if (pk < 0) continue;
+      const newest = new Map(); // key -> newest version
+      for (const t of tbl.tuples) {
+        if (t.table !== table) continue;
+        const key = String(t.values[pk]);
+        const cur = newest.get(key);
+        if (!cur || t.xmin > cur.xmin) newest.set(key, t);
+      }
+      const keep = new Set();
+      for (const t of tbl.tuples) {
+        if (t.table !== table) { keep.add(t); continue; }
+        const isNewest = newest.get(String(t.values[pk])) === t;
+        const superseded = t.xmax !== 0 && t.xmax < boundary;
+        if (isNewest || !superseded) keep.add(t);
+        else dropped += 1;
+      }
+      tbl.tuples = tbl.tuples.filter((t) => keep.has(t));
+    }
+    if (dropped > 0) {
+      this._flushHeap();
+      this._writeMeta();
+    }
+    return dropped;
   }
 
   // Kill the process without a clean shutdown: in-memory state is gone and

@@ -460,6 +460,7 @@ export class Database {
     this.liveSnapshots = new Set(); // snapshots that pin a read xid for vacuum()
     this.indexes = new Map(); // table -> KeyIndex (lazy, versioned)
     this.indexSources = new Map(); // table -> 'disk' | 'rebuilt' | 'memory'
+    this.indexWrites = new Map(); // slot -> {pagesWritten, pagesTotal} for the last flush
     this.walFd = null;
     this.heapFd = null;
     this._open = false;
@@ -714,7 +715,12 @@ export class Database {
     idx._sync();
     let versions = 0;
     for (const k of idx.keys) versions += idx.byKey.get(k).length;
-    return { source: this.indexSources.get(`${table}\u0000${col || ''}`), keys: idx.keys.length, versions };
+    const w = this.indexWrites.get(`${table}\u0000${col || ''}`) || {};
+    return {
+      source: this.indexSources.get(`${table}\u0000${col || ''}`), keys: idx.keys.length, versions,
+      pagesWritten: w.pagesWritten === undefined ? 0 : w.pagesWritten,
+      pagesTotal: w.pagesTotal === undefined ? 0 : w.pagesTotal,
+    };
   }
 
   // Write the sorted key map as a page image: page 0 is a JSON header
@@ -740,6 +746,7 @@ export class Database {
       size += s;
     }
     if (entries.length > 0) chunks.push(JSON.stringify({ entries }));
+    // one zero-padded page per chunk
     const data = Buffer.alloc(chunks.length * PAGE_SIZE, 0);
     chunks.forEach((c, i) => Buffer.from(c, 'utf8').copy(data, i * PAGE_SIZE));
     const digest = createHash('sha256').update(data).digest('hex');
@@ -751,12 +758,28 @@ export class Database {
     const hb = Buffer.alloc(PAGE_SIZE, 0);
     Buffer.from(header, 'utf8').copy(hb);
     const path = this.indexPath(table, col);
-    const fd = openSync(path, 'w');
+    // Incremental flush: compare each new data page with what is already on
+    // disk and write only the pages whose bytes changed. The header (digest +
+    // appliedLsn) is always rewritten; if the file is missing, short, or has
+    // extra pages, every page counts as dirty.
+    let old = null;
+    try { old = readFileSync(path); } catch { /* first write */ }
+    const sameShape = old && old.length === (chunks.length + 1) * PAGE_SIZE;
+    const fd = old ? openSync(path, 'r+') : openSync(path, 'w');
+    let pagesWritten = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      const from = (i + 1) * PAGE_SIZE;
+      const page = data.subarray(i * PAGE_SIZE, (i + 1) * PAGE_SIZE);
+      if (sameShape && Buffer.compare(old.subarray(from, from + PAGE_SIZE), page) === 0) continue;
+      writeSync(fd, page, 0, PAGE_SIZE, from);
+      pagesWritten += 1;
+    }
     writeSync(fd, hb, 0, PAGE_SIZE, 0);
-    if (data.length > 0) writeSync(fd, data, 0, data.length, PAGE_SIZE);
+    ftruncateSync(fd, (chunks.length + 1) * PAGE_SIZE);
     fsyncSync(fd);
     closeSync(fd);
     this.indexSources.set(`${table}\u0000${col || ''}`, 'disk');
+    this.indexWrites.set(`${table}\u0000${col || ''}`, { pagesWritten, pagesTotal: chunks.length });
   }
 
   // Try to load the index page image. Returns true only when the file is
@@ -792,6 +815,7 @@ export class Database {
     }
     if (entries.length !== header.keys) return false;
     idx.load(entries);
+    this.indexWrites.set(`${table}\u0000${idx.tbl.columns[idx.keyCol].name === this.tables.get(table).columns[header.pk].name ? '' : idx.tbl.columns[idx.keyCol].name}`, { pagesWritten: 0, pagesTotal: header.pages });
     return true;
   }
 

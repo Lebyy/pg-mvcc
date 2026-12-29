@@ -16,8 +16,10 @@ import {
   readSync, writeFileSync, writeSync, ftruncateSync, statSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 
 export const PAGE_SIZE = 4096;
+export const INDEX_FORMAT = 'pgmvcc-index-v1';
 
 const TYPES = { INT: 'int', INTEGER: 'int', TEXT: 'text', BOOL: 'bool', BOOLEAN: 'bool' };
 
@@ -130,6 +132,30 @@ class KeyIndex {
       else if (p.op === 'lte') high = Math.min(high, p.value);
     }
     return { low, high };
+  }
+
+  // Entries for the on-disk page image: sorted by key, version chains as
+  // plain {xmin, xmax, values} records (no object identity on disk).
+  entries() {
+    this._sync();
+    return this.keys.map((k) => ({
+      key: k,
+      versions: this.byKey.get(k).map((t) => ({ xmin: t.xmin, xmax: t.xmax, values: t.values })),
+    }));
+  }
+
+  // Install entries read from the index page image (no heap scan). The
+  // entries are copies: visibility only reads xmin/xmax/values.
+  load(entries) {
+    this.byKey = new Map();
+    this.keys = [];
+    for (const e of entries) {
+      const tuples = e.versions.map((v) => ({ table: this.tbl.name, xmin: v.xmin, xmax: v.xmax, values: v.values }));
+      this.byKey.set(e.key, tuples);
+      this.keys.push(e.key);
+    }
+    this.keys.sort(compare);
+    this.version = this.tbl.version;
   }
 
   // Keys inside the predicate bounds, with their version chains.
@@ -371,6 +397,7 @@ export class Database {
     this.committed = new Set(); // xids of committed transactions
     this.liveSnapshots = new Set(); // snapshots that pin a read xid for vacuum()
     this.indexes = new Map(); // table -> KeyIndex (lazy, versioned)
+    this.indexSources = new Map(); // table -> 'disk' | 'rebuilt' | 'memory'
     this.walFd = null;
     this.heapFd = null;
     this._open = false;
@@ -386,6 +413,7 @@ export class Database {
     this.metaPath = metaPath;
     this.heapPath = heapPath;
     this.walPath = walPath;
+    this.dirPath = this.dir;
     if (existsSync(metaPath)) {
       const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
       this.appliedLsn = meta.appliedLsn;
@@ -496,6 +524,9 @@ export class Database {
     }
     fsyncSync(this.heapFd);
     this.nextPage = pages.length;
+    for (const [table, tbl] of this.tables) {
+      if (tbl.columns.some((c) => c.pk)) this._writeIndex(table);
+    }
   }
 
   _appendWal(rec) {
@@ -550,9 +581,101 @@ export class Database {
     let idx = this.indexes.get(table);
     if (!idx || idx.pk !== pk) {
       idx = new KeyIndex(tbl, pk);
+      const loaded = this._loadIndex(table, idx);
+      this.indexSources.set(table, loaded ? 'disk' : 'rebuilt');
       this.indexes.set(table, idx);
     }
     return idx;
+  }
+
+  // Path of the index page image for a table.
+  indexPath(table) {
+    return join(this.dir, `index-${table}.pages`);
+  }
+
+  // Index facts for tests and diagnostics: where the entries came from, how
+  // many keys, how many versions.
+  indexStats(table) {
+    const idx = this._index(table);
+    idx._sync();
+    let versions = 0;
+    for (const k of idx.keys) versions += idx.byKey.get(k).length;
+    return { source: this.indexSources.get(table), keys: idx.keys.length, versions };
+  }
+
+  // Write the sorted key map as a page image: page 0 is a JSON header
+  // (format, table, pk, appliedLsn, counts, sha256 of the data pages), then
+  // one JSON chunk per page. Same table + same ops => same bytes.
+  _writeIndex(table) {
+    const tbl = this.tables.get(table);
+    if (!tbl) return;
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    if (pk < 0) return;
+    const idx = this._index(table);
+    const chunks = [];
+    let entries = [];
+    let size = 0;
+    for (const e of idx.entries()) {
+      const s = JSON.stringify(e).length + 2;
+      if (size + s > PAGE_SIZE - 8 && entries.length > 0) {
+        chunks.push(JSON.stringify({ entries }));
+        entries = [];
+        size = 0;
+      }
+      entries.push(e);
+      size += s;
+    }
+    if (entries.length > 0) chunks.push(JSON.stringify({ entries }));
+    const data = Buffer.alloc(chunks.length * PAGE_SIZE, 0);
+    chunks.forEach((c, i) => Buffer.from(c, 'utf8').copy(data, i * PAGE_SIZE));
+    const digest = createHash('sha256').update(data).digest('hex');
+    const versions = idx.keys.reduce((n, k) => n + idx.byKey.get(k).length, 0);
+    const header = JSON.stringify({
+      format: INDEX_FORMAT, table, pk, appliedLsn: this.appliedLsn,
+      keys: idx.keys.length, versions, pages: chunks.length, digest,
+    });
+    const hb = Buffer.alloc(PAGE_SIZE, 0);
+    Buffer.from(header, 'utf8').copy(hb);
+    const path = this.indexPath(table);
+    const fd = openSync(path, 'w');
+    writeSync(fd, hb, 0, PAGE_SIZE, 0);
+    if (data.length > 0) writeSync(fd, data, 0, data.length, PAGE_SIZE);
+    fsyncSync(fd);
+    closeSync(fd);
+    this.indexSources.set(table, 'disk');
+  }
+
+  // Try to load the index page image. Returns true only when the file is
+  // whole (page multiple), its format matches, its digest matches the data
+  // pages, and its appliedLsn equals this database's. Anything else returns
+  // false and the caller rebuilds from the heap.
+  _loadIndex(table, idx) {
+    const path = this.indexPath(table);
+    if (!existsSync(path)) return false;
+    let buf;
+    try { buf = readFileSync(path); } catch { return false; }
+    if (buf.length < PAGE_SIZE || buf.length % PAGE_SIZE !== 0) return false;
+    let header;
+    try {
+      header = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
+    } catch { return false; }
+    if (header.format !== INDEX_FORMAT || header.table !== table || header.pk !== idx.pk) return false;
+    if (header.appliedLsn !== this.appliedLsn) return false;
+    const data = buf.subarray(PAGE_SIZE);
+    if (header.pages * PAGE_SIZE !== data.length) return false;
+    const digest = createHash('sha256').update(data).digest('hex');
+    if (digest !== header.digest) return false;
+    const entries = [];
+    for (let p = 0; p < header.pages; p++) {
+      const chunk = data.subarray(p * PAGE_SIZE, (p + 1) * PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim();
+      if (!chunk) continue;
+      let rec;
+      try { rec = JSON.parse(chunk); } catch { return false; }
+      entries.push(...rec.entries);
+    }
+    if (entries.length !== header.keys) return false;
+    idx.load(entries);
+    return true;
   }
 
   // Which plan a SELECT would use. `index` means a primary-key predicate can

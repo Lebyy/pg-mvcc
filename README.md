@@ -8,9 +8,9 @@ A small **Postgres-flavoured storage engine** in plain Node.js: heap pages, tupl
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Runtime dependencies](https://img.shields.io/badge/runtime_dependencies-0-3B82F6?style=for-the-badge)](#-how-it-works)
-[![Tests](https://img.shields.io/badge/tests-20_passing-22D3A6?style=for-the-badge)](#-tests)
+[![Tests](https://img.shields.io/badge/tests-25_passing-22D3A6?style=for-the-badge)](#-tests)
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge)](LICENSE)
-[![Status](https://img.shields.io/badge/status-slice_4-FBBF24?style=for-the-badge)](#-scope-and-limits)
+[![Status](https://img.shields.io/badge/status-slice_5-FBBF24?style=for-the-badge)](#-scope-and-limits)
 
 [**Demo**](#-the-one-command-demo) · [**API**](#-api) · [**How it works**](#-how-it-works) · [**Limits**](#-scope-and-limits)
 
@@ -83,6 +83,8 @@ recovered.query('SELECT * FROM accounts');
 | `db.snapshot()` | a read view pinned at the current xid; `query(sql)` on it |
 | `db.versions(table, pk)` | the version chain for one row, oldest first (`xmin`, `xmax`, `values`) |
 | `db.explain(sql)` | `{plan: 'index' | 'seq', column}` — which access path a `SELECT` takes |
+| `db.indexPath(table)` | path of the on-disk index page image (`index-<table>.pages`) |
+| `db.indexStats(table)` | `{source: 'disk' | 'rebuilt', keys, versions}` — whether the index came from the page image or a heap rebuild |
 | `db.vacuum()` | drop superseded versions no live snapshot can see; returns the count dropped (idempotent) |
 | `db.oldestLiveXid()` | the xid below which vacuum never drops |
 | `db.checkpoint()` | flush heap + meta, set `checkpointLsn = appliedLsn`, truncate `wal.log` to 0 bytes, fsync; returns the number of WAL records folded in |
@@ -130,12 +132,17 @@ npm test        # node --test test/*.test.mjs → 10 passing
 | `slice 4: an index scan returns no duplicate rows for a key with several versions` | 4-version key appears once, newest visible version; 5 keys appear once each |
 | `slice 4: index results match a full heap scan across writes, vacuum, and a restart` | same key set after DELETE/UPDATE/INSERT, `vacuum()`, and reopen |
 | `slice 4: explain() reports an index plan for an indexed column and a seq plan otherwise` | `index` for PK predicates, `seq` for non-PK or no `WHERE` |
+| `slice 5: the index page image is written on flush and a reopen loads it without a rebuild` | `index-<table>.pages` exists, whole pages, reopen reports `source: 'disk'` and the right rows |
+| `slice 5: the index page bytes are deterministic across two identical runs` | two fresh databases fed the same ops produce byte-identical index files |
+| `slice 5: a corrupted index page is detected and the index is rebuilt from the heap` | flipped byte → `source: 'rebuilt'`, right rows, next flush writes a clean image again |
+| `slice 5: a truncated index page falls back to a rebuild and still returns the right rows` | truncated and zero-length files → rebuild, correct rows, no crash |
+| `slice 5: the persisted index reflects updates, deletes and vacuum after a reopen` | tombstones kept as entries until vacuum, `source: 'disk'`, rows match pre-close |
 
 ## 🚧 Scope and limits
 
-Honest list for **slice 4** — each of these is a real gap, not a TODO we claim is done:
+Honest list for **slice 5** — each of these is a real gap, not a TODO we claim is done:
 
-- **Primary-key index exists (slice 4), with real gaps.** A sorted key map over the primary key (lazily rebuilt when the table version changes) answers `WHERE pk <op> lit [AND ...]` with `=`, `!=`, `<`, `<=`, `>`, `>=`; the index only narrows the keys visited, and each candidate version is still filtered by the same snapshot visibility and newest-visible-version rule as the heap scan, so an old snapshot never sees a dirty or too-new entry and a multi-version key is returned once. `explain()` reports `index` vs `seq`. Still missing: **no secondary indexes** (non-PK `WHERE` is a full heap scan), the index is **in-memory only** (rebuilt from the heap on open, not persisted or WAL-logged), it is a sorted map rather than a B-tree page, and `UPDATE`/`DELETE` still match a single equality predicate.
+- **Primary-key index exists (slice 4/5), with real gaps.** A sorted key map over the primary key answers `WHERE pk <op> lit [AND ...]` with `=`, `!=`, `<`, `<=`, `>`, `>=`; the index only narrows the keys visited, and each candidate version is still filtered by the same snapshot visibility and newest-visible-version rule as the heap scan, so an old snapshot never sees a dirty or too-new entry and a multi-version key is returned once. `explain()` reports `index` vs `seq`. Since slice 5 the map is **persisted** as `index-<table>.pages`: page 0 is a JSON header (format `pgmvcc-index-v1`, table, pk, `appliedLsn`, key/version counts, sha256 of the data pages), the data pages hold sorted key entries with version chains, and the bytes are **deterministic** for identical ops (no timestamps, stable key order, zero-padded pages). A reopen loads the image when the format, page count, digest and `appliedLsn` all match; a corrupted, truncated or stale file is detected and the index is **rebuilt from the heap** (`indexStats().source` says which). Still missing: **no secondary indexes** (non-PK `WHERE` is a full heap scan), the image is a **full rewrite** on every flush (not an incremental page write, not WAL-logged), it is a sorted map rather than a B-tree page, and `UPDATE`/`DELETE` still match a single equality predicate.
 - **`DELETE` + vacuum exist (slice 2)** — `DELETE` sets `xmax`; `vacuum()` drops superseded versions whose `xmax` is below the oldest live snapshot (0 while a snapshot is open, drops after it closes; idempotent; the newest version / tombstone always survives; a row created and deleted in one transaction leaves no version). Still missing: **no automatic vacuum** (the caller runs it), no free-space map, and `vacuum()` rewrites the whole heap file.
 - **WAL checkpoint/truncate exists (slice 3), with real gaps.** `checkpoint()` flushes the heap + meta, records `checkpointLsn = appliedLsn`, truncates `wal.log` to 0 bytes and fsyncs; a restart replays only records with `lsn > checkpointLsn` (none once truncated), so replay is idempotent and yields zero ops on a fully-checkpointed log. Open snapshots are unaffected because the heap keeps every version. Still missing: **the caller must run `checkpoint()`** (no background checkpointer, no WAL size trigger), **no free-space map**, **the heap is rewritten in full** on checkpoint/vacuum, and the log is a single segment — no archives, no replication, no byte-deterministic log format, and still **not wire-compatible** with Postgres.
 - **One writer at a time in practice.** Write conflicts are detected at commit, but there is no lock manager, no serializable isolation, and no predicate locking.
@@ -152,7 +159,8 @@ Honest list for **slice 4** — each of these is a real gap, not a TODO we claim
 2. **slice 2 (done):** `DELETE` sets `xmax`; `vacuum()` GCs only versions below the oldest live snapshot, idempotent, tombstones survive, net-zero transactions leave no version; 10 tests.
 3. **slice 3 (done):** `checkpoint()` flushes heap + meta, records `checkpointLsn`, truncates `wal.log`; restart replays only the suffix; crash mid-sequence matches a clean run; open snapshots keep their versions; 15 tests.
 4. **slice 4 (done):** sorted primary-key index with range predicates (`=`, `<`, `<=`, `>`, `>=`, `AND`), snapshot visibility shared with the heap scan, `explain()`; 20 tests.
-5. **slice 5:** byte-deterministic WAL log; secondary indexes; persisted index pages.
+5. **slice 5 (done):** the index is persisted as a deterministic page image (`index-<table>.pages`, header + sha256 digest + `appliedLsn`), loaded on reopen, rebuilt from the heap on corruption/truncation/staleness; 25 tests.
+6. **slice 6:** byte-deterministic WAL log; secondary indexes; incremental index page writes.
 
 ## 📄 License
 

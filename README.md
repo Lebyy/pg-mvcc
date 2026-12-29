@@ -8,9 +8,9 @@ A small **Postgres-flavoured storage engine** in plain Node.js: heap pages, tupl
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Runtime dependencies](https://img.shields.io/badge/runtime_dependencies-0-3B82F6?style=for-the-badge)](#-how-it-works)
-[![Tests](https://img.shields.io/badge/tests-15_passing-22D3A6?style=for-the-badge)](#-tests)
+[![Tests](https://img.shields.io/badge/tests-20_passing-22D3A6?style=for-the-badge)](#-tests)
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge)](LICENSE)
-[![Status](https://img.shields.io/badge/status-slice_3-FBBF24?style=for-the-badge)](#-scope-and-limits)
+[![Status](https://img.shields.io/badge/status-slice_4-FBBF24?style=for-the-badge)](#-scope-and-limits)
 
 [**Demo**](#-the-one-command-demo) · [**API**](#-api) · [**How it works**](#-how-it-works) · [**Limits**](#-scope-and-limits)
 
@@ -82,6 +82,7 @@ recovered.query('SELECT * FROM accounts');
 | `db.transaction()` | `tx.exec(sql)`, `tx.commit()` (throws `WRITE_CONFLICT`), `tx.rollback()` |
 | `db.snapshot()` | a read view pinned at the current xid; `query(sql)` on it |
 | `db.versions(table, pk)` | the version chain for one row, oldest first (`xmin`, `xmax`, `values`) |
+| `db.explain(sql)` | `{plan: 'index' | 'seq', column}` — which access path a `SELECT` takes |
 | `db.vacuum()` | drop superseded versions no live snapshot can see; returns the count dropped (idempotent) |
 | `db.oldestLiveXid()` | the xid below which vacuum never drops |
 | `db.checkpoint()` | flush heap + meta, set `checkpointLsn = appliedLsn`, truncate `wal.log` to 0 bytes, fsync; returns the number of WAL records folded in |
@@ -89,7 +90,7 @@ recovered.query('SELECT * FROM accounts');
 | `db.crash()` | drop in-memory state, reopen from heap + WAL, return the new handle |
 | `db.close()` | fsync and close the file handles |
 
-SQL subset: `CREATE TABLE (INT|TEXT|BOOL, PRIMARY KEY)`, `INSERT ... VALUES`, `UPDATE ... SET ... WHERE col = lit`, `DELETE ... WHERE col = lit`, `SELECT * FROM ... [WHERE col = lit]`, plus `BEGIN`-style transactions via `db.transaction()`.
+SQL subset: `CREATE TABLE (INT|TEXT|BOOL, PRIMARY KEY)`, `INSERT ... VALUES`, `UPDATE ... SET ... WHERE col = lit`, `DELETE ... WHERE col = lit`, `SELECT * FROM ... [WHERE col <op> lit [AND ...]]` with `=`, `!=`, `<`, `<=`, `>`, `>=` and `AND` conjunctions, plus `BEGIN`-style transactions via `db.transaction()`. A predicate on the primary key uses the key index; anything else walks the heap.
 
 ## 🧠 How it works
 
@@ -124,12 +125,17 @@ npm test        # node --test test/*.test.mjs → 10 passing
 | `slice 3: a crash mid-sequence recovers the same row set as a clean run` | checkpoint in the middle, one more write, `crash()` → identical rows to a clean run |
 | `slice 3: replaying a fully-checkpointed WAL yields zero ops and does not duplicate rows` | empty segment, `checkpointLsn` preserved, row count stable across two reopens |
 | `slice 3: an open snapshot older than the checkpoint keeps its versions readable` | snapshot still sees the pre-update version after `checkpoint()` and after a restart |
+| `slice 4: a range predicate on the primary key returns exactly the matching rows` | `=`, `<`, `<=`, `>`, `>=`, `AND`, and an empty range over the key index |
+| `slice 4: an index scan applies the same snapshot visibility as the heap scan` | an old snapshot's range scan still sees pre-delete/pre-update rows; a new one sees committed state |
+| `slice 4: an index scan returns no duplicate rows for a key with several versions` | 4-version key appears once, newest visible version; 5 keys appear once each |
+| `slice 4: index results match a full heap scan across writes, vacuum, and a restart` | same key set after DELETE/UPDATE/INSERT, `vacuum()`, and reopen |
+| `slice 4: explain() reports an index plan for an indexed column and a seq plan otherwise` | `index` for PK predicates, `seq` for non-PK or no `WHERE` |
 
 ## 🚧 Scope and limits
 
-Honest list for **slice 3** — each of these is a real gap, not a TODO we claim is done:
+Honest list for **slice 4** — each of these is a real gap, not a TODO we claim is done:
 
-- **No indexes.** `WHERE` is a full scan over the table's tuples. Slice 3 adds a versioned key index.
+- **Primary-key index exists (slice 4), with real gaps.** A sorted key map over the primary key (lazily rebuilt when the table version changes) answers `WHERE pk <op> lit [AND ...]` with `=`, `!=`, `<`, `<=`, `>`, `>=`; the index only narrows the keys visited, and each candidate version is still filtered by the same snapshot visibility and newest-visible-version rule as the heap scan, so an old snapshot never sees a dirty or too-new entry and a multi-version key is returned once. `explain()` reports `index` vs `seq`. Still missing: **no secondary indexes** (non-PK `WHERE` is a full heap scan), the index is **in-memory only** (rebuilt from the heap on open, not persisted or WAL-logged), it is a sorted map rather than a B-tree page, and `UPDATE`/`DELETE` still match a single equality predicate.
 - **`DELETE` + vacuum exist (slice 2)** — `DELETE` sets `xmax`; `vacuum()` drops superseded versions whose `xmax` is below the oldest live snapshot (0 while a snapshot is open, drops after it closes; idempotent; the newest version / tombstone always survives; a row created and deleted in one transaction leaves no version). Still missing: **no automatic vacuum** (the caller runs it), no free-space map, and `vacuum()` rewrites the whole heap file.
 - **WAL checkpoint/truncate exists (slice 3), with real gaps.** `checkpoint()` flushes the heap + meta, records `checkpointLsn = appliedLsn`, truncates `wal.log` to 0 bytes and fsyncs; a restart replays only records with `lsn > checkpointLsn` (none once truncated), so replay is idempotent and yields zero ops on a fully-checkpointed log. Open snapshots are unaffected because the heap keeps every version. Still missing: **the caller must run `checkpoint()`** (no background checkpointer, no WAL size trigger), **no free-space map**, **the heap is rewritten in full** on checkpoint/vacuum, and the log is a single segment — no archives, no replication, no byte-deterministic log format, and still **not wire-compatible** with Postgres.
 - **One writer at a time in practice.** Write conflicts are detected at commit, but there is no lock manager, no serializable isolation, and no predicate locking.
@@ -145,7 +151,8 @@ Honest list for **slice 3** — each of these is a real gap, not a TODO we claim
 1. **slice 1 (done):** heap pages + tuple headers, snapshots, first-committer-wins, WAL + replay, `crash()`, SQL subset, 5 tests.
 2. **slice 2 (done):** `DELETE` sets `xmax`; `vacuum()` GCs only versions below the oldest live snapshot, idempotent, tombstones survive, net-zero transactions leave no version; 10 tests.
 3. **slice 3 (done):** `checkpoint()` flushes heap + meta, records `checkpointLsn`, truncates `wal.log`; restart replays only the suffix; crash mid-sequence matches a clean run; open snapshots keep their versions; 15 tests.
-4. **slice 4:** range predicates + a versioned key index whose scan respects snapshot visibility; byte-deterministic log.
+4. **slice 4 (done):** sorted primary-key index with range predicates (`=`, `<`, `<=`, `>`, `>=`, `AND`), snapshot visibility shared with the heap scan, `explain()`; 20 tests.
+5. **slice 5:** byte-deterministic WAL log; secondary indexes; persisted index pages.
 
 ## 📄 License
 

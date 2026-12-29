@@ -31,6 +31,35 @@ function parseLiteral(tok) {
   throw new Error(`bad literal: ${s}`);
 }
 
+const OPS = { '=': 'eq', '>': 'gt', '>=': 'gte', '<': 'lt', '<=': 'lte', '!=': 'ne', '<>': 'ne' };
+
+// Parse a WHERE clause into a conjunction of {col, op, value} predicates.
+function parseWhere(str) {
+  return str.split(/\s+AND\s+/i).map((part) => {
+    const m = /^(\w+)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/.exec(part.trim());
+    if (!m) throw new Error(`unsupported predicate: ${part}`);
+    return { col: m[1], op: OPS[m[2]], value: parseLiteral(m[3]) };
+  });
+}
+
+function compare(a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+}
+
+function matchPredicate(v, p) {
+  const c = compare(v, p.value);
+  switch (p.op) {
+    case 'eq': return c === 0;
+    case 'ne': return c !== 0;
+    case 'gt': return c > 0;
+    case 'gte': return c >= 0;
+    case 'lt': return c < 0;
+    case 'lte': return c <= 0;
+    default: return false;
+  }
+}
+
 function splitStatements(sql) {
   return sql.split(';').map((s) => s.trim()).filter(Boolean);
 }
@@ -54,15 +83,68 @@ function parseStatement(sql) {
       const [col, val] = s.split('=');
       return [col.trim(), parseLiteral(val)];
     });
-    return { kind: 'update', table: m[1], sets, where: { col: m[3], value: parseLiteral(m[4]) } };
+    return { kind: 'update', table: m[1], sets, where: { col: m[3], op: 'eq', value: parseLiteral(m[4]) } };
   }
   if ((m = /^DELETE\s+FROM\s+(\w+)\s+WHERE\s+(\w+)\s*=\s*(.+)$/i.exec(sql))) {
-    return { kind: 'delete', table: m[1], where: { col: m[2], value: parseLiteral(m[3]) } };
+    return { kind: 'delete', table: m[1], where: { col: m[2], op: 'eq', value: parseLiteral(m[3]) } };
   }
-  if ((m = /^SELECT\s+\*\s+FROM\s+(\w+)(?:\s+WHERE\s+(\w+)\s*=\s*(.+))?$/i.exec(sql))) {
-    return { kind: 'select', table: m[1], where: m[2] ? { col: m[2], value: parseLiteral(m[3]) } : null };
+  if ((m = /^SELECT\s+\*\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+))?$/i.exec(sql))) {
+    return { kind: 'select', table: m[1], where: m[2] ? parseWhere(m[2]) : null };
   }
   throw new Error(`unsupported SQL: ${sql}`);
+}
+
+// A sorted key map over the primary key. The index only narrows the keys a
+// scan must visit; snapshot visibility and "newest visible version" are still
+// decided per version by the caller, so an index scan can never return a
+// dirty, too-new, or superseded row. Rebuilt lazily when the table changes.
+class KeyIndex {
+  constructor(tbl, pk) {
+    this.tbl = tbl;
+    this.pk = pk;
+    this.version = -1;
+    this.keys = [];
+    this.byKey = new Map();
+  }
+
+  _sync() {
+    if (this.version === this.tbl.version) return;
+    this.byKey = new Map();
+    for (const t of this.tbl.tuples) {
+      if (t.table !== this.tbl.name) continue;
+      const k = t.values[this.pk];
+      if (!this.byKey.has(k)) this.byKey.set(k, []);
+      this.byKey.get(k).push(t);
+    }
+    this.keys = [...this.byKey.keys()].sort(compare);
+    this.version = this.tbl.version;
+  }
+
+  _bound(where, pkName, low, high) {
+    for (const p of where) {
+      if (p.col !== pkName) continue;
+      if (p.op === 'eq') { low = Math.max(low, p.value); high = Math.min(high, p.value); }
+      else if (p.op === 'gt') low = Math.max(low, p.value);
+      else if (p.op === 'gte') low = Math.max(low, p.value);
+      else if (p.op === 'lt') high = Math.min(high, p.value);
+      else if (p.op === 'lte') high = Math.min(high, p.value);
+    }
+    return { low, high };
+  }
+
+  // Keys inside the predicate bounds, with their version chains.
+  range(where, pk) {
+    this._sync();
+    const pkName = this.tbl.columns[pk].name;
+    const { low, high } = this._bound(where, pkName, -Infinity, Infinity);
+    const out = [];
+    for (const k of this.keys) {
+      if (low !== -Infinity && compare(k, low) < 0) continue;
+      if (high !== Infinity && compare(k, high) > 0) continue;
+      out.push({ key: k, tuples: this.byKey.get(k) });
+    }
+    return out;
+  }
 }
 
 class Snapshot {
@@ -75,20 +157,62 @@ class Snapshot {
     this._closed = false;
     this.db.liveSnapshots.add(this);
   }
+  // Plan for a SELECT: an index scan when a predicate on the primary key can
+  // bound the range, otherwise a heap scan. The index never decides
+  // visibility — it only narrows which keys to look at.
+  _plan(table, where) {
+    const tbl = this.db.tables.get(table);
+    if (!tbl) throw new Error(`no such table: ${table}`);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    if (pk >= 0 && where) {
+      const pkName = tbl.columns[pk].name;
+      for (const p of where) {
+        if (p.col === pkName) return { plan: 'index', column: pkName, pk };
+      }
+    }
+    return { plan: 'seq', column: where ? where[0].col : null, pk };
+  }
+
+  // Visible current row for one key, using only that key's versions.
+  _visibleVersion(tuples, pk, t) {
+    for (const u of tuples) {
+      if (u !== t && this._visible(u) && u.xmin > t.xmin) return null;
+    }
+    return t;
+  }
+
   // visible versions of every row in a table, newest version per primary key
   _rows(table, where) {
     const tbl = this.db.tables.get(table);
     if (!tbl) throw new Error(`no such table: ${table}`);
     const pk = tbl.columns.findIndex((c) => c.pk);
+    if (where) {
+      for (const p of where) {
+        if (tbl.columns.findIndex((c) => c.name === p.col) < 0) throw new Error(`no such column: ${p.col}`);
+      }
+    }
     const out = [];
+    const plan = this._plan(table, where);
+    const matches = (t) => !where || where.every((p) => {
+      const idx = tbl.columns.findIndex((c) => c.name === p.col);
+      return matchPredicate(t.values[idx], p);
+    });
+    if (plan.plan === 'index') {
+      // sorted key map: only keys inside the predicate's bounds are visited
+      for (const { tuples } of this.db._index(table).range(where, plan.pk)) {
+        for (const t of tuples) {
+          if (!this._visible(t)) continue;
+          if (!matches(t)) continue;
+          if (pk >= 0 && !this._visibleVersion(tuples, pk, t)) continue;
+          out.push(t);
+        }
+      }
+      return out;
+    }
     for (const t of tbl.tuples) {
       if (t.table !== table) continue;
       if (!this._visible(t)) continue;
-      if (where) {
-        const idx = tbl.columns.findIndex((c) => c.name === where.col);
-        if (idx < 0) throw new Error(`no such column: ${where.col}`);
-        if (t.values[idx] !== where.value) continue;
-      }
+      if (!matches(t)) continue;
       if (pk >= 0) {
         // only the newest visible version of a key is the current row
         const newer = tbl.tuples.some((u) => u !== t && u.table === table && u.values[pk] === t.values[pk]
@@ -141,21 +265,25 @@ class Transaction {
     if (!tbl) throw new Error(`no such table: ${st.table}`);
     const pk = tbl.columns.findIndex((c) => c.pk);
     const findVisible = (where) => {
-      const idx = tbl.columns.findIndex((c) => c.name === where.col);
-      if (idx < 0) throw new Error(`no such column: ${where.col}`);
-      return tbl.tuples.filter((t) => t.table === st.table && this._visibleIn(t) && t.values[idx] === where.value
+      const preds = Array.isArray(where) ? where : [where];
+      for (const p of preds) {
+        if (tbl.columns.findIndex((c) => c.name === p.col) < 0) throw new Error(`no such column: ${p.col}`);
+      }
+      return tbl.tuples.filter((t) => t.table === st.table && this._visibleIn(t)
+        && preds.every((p) => matchPredicate(t.values[tbl.columns.findIndex((c) => c.name === p.col)], p))
         && !tbl.tuples.some((u) => u !== t && u.table === st.table && u.values[pk] === t.values[pk]
           && this._visibleIn(u) && u.xmin > t.xmin));
     };
     if (st.kind === 'insert') {
       const t = { table: st.table, xmin: this.xid, xmax: 0, values: st.values.slice() };
       tbl.tuples.push(t);
+      tbl.version += 1;
       this.ops.push({ kind: 'insert', table: st.table, values: st.values.slice() });
       if (pk >= 0) this.writes.set(`${st.table}\u0000${st.values[pk]}`, { base: 0 });
       return;
     }
     if (st.kind === 'update') {
-      for (const t of findVisible(st.where)) {
+      for (const t of findVisible([st.where])) {
         t.xmax = this.xid;
         const values = t.values.slice();
         for (const [col, val] of st.sets) {
@@ -165,17 +293,19 @@ class Transaction {
         }
         const nt = { table: st.table, xmin: this.xid, xmax: 0, values };
         tbl.tuples.push(nt);
+        tbl.version += 1;
         this.ops.push({ kind: 'update', table: st.table, where: st.where, values, oldXmin: t.xmin });
         if (pk >= 0) this.writes.set(`${st.table}\u0000${t.values[pk]}`, { base: t.xmin });
       }
       return;
     }
     if (st.kind === 'delete') {
-      for (const t of findVisible(st.where)) {
+      for (const t of findVisible([st.where])) {
         if (t.xmin === this.xid) {
           // created and deleted in this same transaction: no version at all,
           // and the insert op must not be replayed
           tbl.tuples = tbl.tuples.filter((u) => u !== t);
+          tbl.version += 1;
           this.ops = this.ops.filter((op) => !(op.kind === 'insert' && op.table === st.table
             && JSON.stringify(op.values) === JSON.stringify(t.values)));
           if (pk >= 0) this.writes.delete(`${st.table}\u0000${t.values[pk]}`);
@@ -240,6 +370,7 @@ export class Database {
     this.checkpointLsn = 0; // everything up to this lsn is durable in the heap
     this.committed = new Set(); // xids of committed transactions
     this.liveSnapshots = new Set(); // snapshots that pin a read xid for vacuum()
+    this.indexes = new Map(); // table -> KeyIndex (lazy, versioned)
     this.walFd = null;
     this.heapFd = null;
     this._open = false;
@@ -279,8 +410,9 @@ export class Database {
       if (!chunk) continue;
       const rec = JSON.parse(chunk);
       for (const t of rec.tuples) {
-        if (!this.tables.has(rec.table)) this.tables.set(rec.table, { columns: rec.columns, tuples: [] });
+        if (!this.tables.has(rec.table)) this.tables.set(rec.table, { name: rec.table, columns: rec.columns, tuples: [], version: 0 });
         this.tables.get(rec.table).tuples.push(t);
+        this.tables.get(rec.table).version += 1;
       }
     }
   }
@@ -302,7 +434,7 @@ export class Database {
 
   _applyOp(op) {
     if (op.kind === 'create') {
-      if (!this.tables.has(op.table)) this.tables.set(op.table, { columns: op.columns, tuples: [] });
+      if (!this.tables.has(op.table)) this.tables.set(op.table, { name: op.table, columns: op.columns, tuples: [], version: 0 });
       return;
     }
     const tbl = this.tables.get(op.table);
@@ -313,13 +445,13 @@ export class Database {
       // must not insert the same record twice
       const dup = tbl.tuples.some((t) => t.table === op.table && t.xmin === op.xid
         && JSON.stringify(t.values) === JSON.stringify(op.values));
-      if (!dup) tbl.tuples.push({ table: op.table, xmin: op.xid, xmax: 0, values: op.values });
+      if (!dup) { tbl.tuples.push({ table: op.table, xmin: op.xid, xmax: 0, values: op.values }); tbl.version += 1; }
     } else if (op.kind === 'update') {
       const old = tbl.tuples.find((t) => t.table === op.table && t.xmin === op.oldXmin && t.xmax === op.xid);
       if (old) old.xmax = op.xid;
       const dup = tbl.tuples.some((t) => t.table === op.table && t.xmin === op.xid
         && JSON.stringify(t.values) === JSON.stringify(op.values));
-      if (!dup) tbl.tuples.push({ table: op.table, xmin: op.xid, xmax: 0, values: op.values });
+      if (!dup) { tbl.tuples.push({ table: op.table, xmin: op.xid, xmax: 0, values: op.values }); tbl.version += 1; }
     } else if (op.kind === 'delete') {
       const old = tbl.tuples.find((t) => t.table === op.table && t.xmin === op.oldXmin && t.xmax === op.xid);
       if (old) old.xmax = op.xid;
@@ -407,6 +539,31 @@ export class Database {
       }));
   }
 
+  // The primary-key index for a table (created lazily; rebuilt when the table
+  // changes). The index never holds visibility state: entries are version
+  // chains and the scan filters them with the same snapshot rules as the heap.
+  _index(table) {
+    const tbl = this.tables.get(table);
+    if (!tbl) throw new Error(`no such table: ${table}`);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    if (pk < 0) throw new Error(`no primary key on ${table}`);
+    let idx = this.indexes.get(table);
+    if (!idx || idx.pk !== pk) {
+      idx = new KeyIndex(tbl, pk);
+      this.indexes.set(table, idx);
+    }
+    return idx;
+  }
+
+  // Which plan a SELECT would use. `index` means a primary-key predicate can
+  // bound the scan; `seq` means the whole heap is walked.
+  explain(sql) {
+    const st = parseStatement(sql);
+    if (st.kind !== 'select') throw new Error('explain takes SELECT');
+    const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, st.where);
+    return { plan: plan.plan, column: plan.column };
+  }
+
   // The xid below which no live snapshot can see: the smallest open snapshot
   // xid, or nextXid when nothing is open. Vacuum never drops a version whose
   // xmax is at or above this boundary.
@@ -442,6 +599,7 @@ export class Database {
         else dropped += 1;
       }
       tbl.tuples = tbl.tuples.filter((t) => keep.has(t));
+      tbl.version += 1;
     }
     if (dropped > 0) {
       this._flushHeap();
@@ -490,7 +648,7 @@ export class Database {
 
   _createTable(name, columns) {
     if (this.tables.has(name)) throw new Error(`table exists: ${name}`);
-    this.tables.set(name, { columns, tuples: [] });
+    this.tables.set(name, { name, columns, tuples: [], version: 0 });
   }
 
   _commit(tx) {
@@ -510,6 +668,7 @@ export class Database {
     for (const tbl of this.tables.values()) {
       tbl.tuples = tbl.tuples.filter((t) => t.xmin !== tx.xid);
       for (const t of tbl.tuples) if (t.xmax === tx.xid) t.xmax = 0;
+      tbl.version += 1;
     }
   }
 }

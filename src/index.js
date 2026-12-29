@@ -21,6 +21,18 @@ import { createHash } from 'node:crypto';
 export const PAGE_SIZE = 4096;
 export const INDEX_FORMAT = 'pgmvcc-index-v1';
 export const WAL_FORMAT = 'pgmvcc-wal-v1';
+export const HEAP_TRAILER = 8; // 8 hex chars of CRC32 at the end of every heap page
+
+// Raised when heap.pages fails its per-page CRC32 check. `page` is the
+// 0-based page index; `code` is HEAP_CHECKSUM_MISMATCH or HEAP_PAGE_TRUNCATED.
+export class HeapChecksumError extends Error {
+  constructor(message, { page, code }) {
+    super(message);
+    this.name = 'HeapChecksumError';
+    this.code = code;
+    this.page = page;
+  }
+}
 
 // CRC32 (IEEE) over the UTF-8 payload bytes: catches a torn or corrupted tail.
 const CRC_TABLE = (() => {
@@ -441,9 +453,27 @@ class Transaction {
 }
 
 export class Database {
-  static open(file) {
+  static open(file, opts = {}) {
     const db = new Database(file);
-    db._load();
+    try {
+      db._load(opts);
+    } catch (err) {
+      if (opts.recover && err instanceof HeapChecksumError) return Database._recover(file, opts);
+      throw err;
+    }
+    return db;
+  }
+
+  // Rebuild heap.pages from the WAL after a checksum failure: start from an
+  // empty heap, replay every record from LSN 0 (ignoring checkpointLsn, since
+  // the heap is the thing being rebuilt), then flush a clean image.
+  static _recover(file, opts) {
+    const db = new Database(file);
+    db.recovering = true;
+    db._load(opts);
+    db.recovering = false;
+    db._flushHeap();
+    db._writeMeta();
     return db;
   }
 
@@ -468,7 +498,7 @@ export class Database {
 
   // ---- lifecycle -------------------------------------------------------
 
-  _load() {
+  _load(opts = {}) {
     mkdirSync(this.dir, { recursive: true });
     const metaPath = join(this.dir, 'meta.json');
     const heapPath = join(this.dir, 'heap.pages');
@@ -487,7 +517,15 @@ export class Database {
       this.checkpointLsn = meta.checkpointLsn !== undefined ? meta.checkpointLsn : meta.appliedLsn;
       this.nextLsn = meta.appliedLsn + 1;
     }
-    if (existsSync(heapPath)) this._readHeap();
+    if (this.recovering) {
+      // drop the corrupt heap, then replay the whole WAL from lsn 0
+      this.tables = new Map();
+      this.committed = new Set();
+      this.appliedLsn = 0;
+      this.nextLsn = 1;
+      this.checkpointLsn = 0;
+      writeFileSync(heapPath, '');
+    } else if (existsSync(heapPath)) this._readHeap();
     for (const [name, cols] of Object.entries(this.savedSecondary || {})) {
       const t = this.tables.get(name);
       if (t) t.secondary = cols.slice();
@@ -500,9 +538,23 @@ export class Database {
 
   _readHeap() {
     const buf = readFileSync(this.heapPath);
-    const pages = Math.floor(buf.length / PAGE_SIZE);
+    if (buf.length % PAGE_SIZE !== 0) {
+      throw new HeapChecksumError(`heap.pages is not a whole number of pages (${buf.length} bytes)`,
+        { page: Math.floor(buf.length / PAGE_SIZE), code: 'HEAP_PAGE_TRUNCATED' });
+    }
+    const pages = buf.length / PAGE_SIZE;
     for (let p = 0; p < pages; p++) {
-      const chunk = buf.subarray(p * PAGE_SIZE, (p + 1) * PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim();
+      const page = buf.subarray(p * PAGE_SIZE, (p + 1) * PAGE_SIZE);
+      const body = page.subarray(0, PAGE_SIZE - HEAP_TRAILER);
+      const trailer = page.subarray(PAGE_SIZE - HEAP_TRAILER).toString('utf8');
+      // A zero trailer means a page written before slice 9: accept it, the
+      // page is rewritten with a checksum on the next flush. Any other
+      // value must equal the CRC32 of the page body.
+      if (trailer !== '\u0000'.repeat(HEAP_TRAILER) && trailer !== crc32(body).toString(16).padStart(8, '0')) {
+        throw new HeapChecksumError(`heap.pages page ${p} failed its CRC32 check (stored ${trailer}, computed ${crc32(body).toString(16).padStart(8, '0')})`,
+          { page: p, code: 'HEAP_CHECKSUM_MISMATCH' });
+      }
+      const chunk = body.toString('utf8').replace(/\u0000+$/, '').trim();
       if (!chunk) continue;
       const rec = JSON.parse(chunk);
       for (const t of rec.tuples) {
@@ -549,7 +601,7 @@ export class Database {
       valid = offset;
     }
     if (valid < buf.length) truncateSync(this.walPath, valid);
-    this._writeMeta();
+    if (!this.recovering) this._writeMeta();
   }
 
   _applyOp(op) {
@@ -606,7 +658,7 @@ export class Database {
       for (const t of tbl.tuples) {
         const rec = { table, columns: tbl.columns, tuples: [t] };
         const s = JSON.stringify(rec).length + 1;
-        if (size + s > PAGE_SIZE - 8 && tuples.length > 0) {
+        if (size + s > PAGE_SIZE - 8 - HEAP_TRAILER && tuples.length > 0) {
           pages.push(JSON.stringify({ table, columns: tbl.columns, tuples }));
           tuples = [];
           size = 0;
@@ -620,7 +672,9 @@ export class Database {
     let offset = 0;
     for (const p of pages) {
       const b = Buffer.alloc(PAGE_SIZE, 0);
-      Buffer.from(p, 'utf8').copy(b);
+      Buffer.from(p, 'utf8').copy(b, 0, 0, PAGE_SIZE - HEAP_TRAILER);
+      Buffer.from(crc32(b.subarray(0, PAGE_SIZE - HEAP_TRAILER)).toString(16).padStart(HEAP_TRAILER, '0'), 'utf8')
+        .copy(b, PAGE_SIZE - HEAP_TRAILER);
       writeSync(this.heapFd, b, 0, PAGE_SIZE, offset);
       offset += PAGE_SIZE;
     }

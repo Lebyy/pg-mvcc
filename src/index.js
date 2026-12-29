@@ -108,6 +108,9 @@ function parseStatement(sql) {
   if ((m = /^DELETE\s+FROM\s+(\w+)\s+WHERE\s+(\w+)\s*=\s*(.+)$/i.exec(sql))) {
     return { kind: 'delete', table: m[1], where: { col: m[2], op: 'eq', value: parseLiteral(m[3]) } };
   }
+  if ((m = /^CREATE\s+INDEX\s+ON\s+(\w+)\s*\(\s*(\w+)\s*\)$/i.exec(sql))) {
+    return { kind: 'index', table: m[1], column: m[2] };
+  }
   if ((m = /^SELECT\s+\*\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+))?$/i.exec(sql))) {
     return { kind: 'select', table: m[1], where: m[2] ? parseWhere(m[2]) : null };
   }
@@ -119,9 +122,10 @@ function parseStatement(sql) {
 // decided per version by the caller, so an index scan can never return a
 // dirty, too-new, or superseded row. Rebuilt lazily when the table changes.
 class KeyIndex {
-  constructor(tbl, pk) {
+  constructor(tbl, keyCol) {
     this.tbl = tbl;
-    this.pk = pk;
+    this.keyCol = keyCol;
+    this.pk = tbl.columns.findIndex((c) => c.pk);
     this.version = -1;
     this.keys = [];
     this.byKey = new Map();
@@ -132,7 +136,7 @@ class KeyIndex {
     this.byKey = new Map();
     for (const t of this.tbl.tuples) {
       if (t.table !== this.tbl.name) continue;
-      const k = t.values[this.pk];
+      const k = t.values[this.keyCol];
       if (!this.byKey.has(k)) this.byKey.set(k, []);
       this.byKey.get(k).push(t);
     }
@@ -141,13 +145,15 @@ class KeyIndex {
   }
 
   _bound(where, pkName, low, high) {
+    // compare-based so a TEXT key bounds correctly too (Math.max on strings
+    // yields NaN); null means unbounded on that side.
+    const up = (cur, v) => (cur === null || compare(v, cur) > 0 ? v : cur);
+    const down = (cur, v) => (cur === null || compare(v, cur) < 0 ? v : cur);
     for (const p of where) {
       if (p.col !== pkName) continue;
-      if (p.op === 'eq') { low = Math.max(low, p.value); high = Math.min(high, p.value); }
-      else if (p.op === 'gt') low = Math.max(low, p.value);
-      else if (p.op === 'gte') low = Math.max(low, p.value);
-      else if (p.op === 'lt') high = Math.min(high, p.value);
-      else if (p.op === 'lte') high = Math.min(high, p.value);
+      if (p.op === 'eq') { low = up(low, p.value); high = down(high, p.value); }
+      else if (p.op === 'gt' || p.op === 'gte') low = up(low, p.value);
+      else if (p.op === 'lt' || p.op === 'lte') high = down(high, p.value);
     }
     return { low, high };
   }
@@ -177,14 +183,14 @@ class KeyIndex {
   }
 
   // Keys inside the predicate bounds, with their version chains.
-  range(where, pk) {
+  range(where) {
     this._sync();
-    const pkName = this.tbl.columns[pk].name;
-    const { low, high } = this._bound(where, pkName, -Infinity, Infinity);
+    const keyName = this.tbl.columns[this.keyCol].name;
+    const { low, high } = this._bound(where, keyName, null, null);
     const out = [];
     for (const k of this.keys) {
-      if (low !== -Infinity && compare(k, low) < 0) continue;
-      if (high !== Infinity && compare(k, high) > 0) continue;
+      if (low !== null && compare(k, low) < 0) continue;
+      if (high !== null && compare(k, high) > 0) continue;
       out.push({ key: k, tuples: this.byKey.get(k) });
     }
     return out;
@@ -212,6 +218,16 @@ class Snapshot {
       const pkName = tbl.columns[pk].name;
       for (const p of where) {
         if (p.col === pkName) return { plan: 'index', column: pkName, pk };
+      }
+    }
+    // one secondary index at most: a bounded predicate on its column
+    // narrows the scan to that key range instead of walking the heap.
+    if (where) {
+      for (const p of where) {
+        if (p.op === 'ne') continue;
+        if ((tbl.secondary || []).includes(p.col)) {
+          return { plan: 'secondary-index', column: p.col, key: p.col, pk };
+        }
       }
     }
     return { plan: 'seq', column: where ? where[0].col : null, pk };
@@ -243,11 +259,26 @@ class Snapshot {
     });
     if (plan.plan === 'index') {
       // sorted key map: only keys inside the predicate's bounds are visited
-      for (const { tuples } of this.db._index(table).range(where, plan.pk)) {
+      for (const { tuples } of this.db._index(table).range(where)) {
         for (const t of tuples) {
           if (!this._visible(t)) continue;
           if (!matches(t)) continue;
           if (pk >= 0 && !this._visibleVersion(tuples, pk, t)) continue;
+          out.push(t);
+        }
+      }
+      return out;
+    }
+    if (plan.plan === 'secondary-index') {
+      // the secondary index narrows the keys; visibility and "newest visible
+      // version per primary key" are still decided per tuple, exactly as the
+      // heap scan does, so a superseded or in-flight version cannot surface.
+      for (const { tuples } of this.db._index(table, plan.column).range(where)) {
+        for (const t of tuples) {
+          if (!this._visible(t)) continue;
+          if (!matches(t)) continue;
+          if (pk >= 0 && tbl.tuples.some((u) => u !== t && u.table === table
+            && u.values[pk] === t.values[pk] && this._visible(u) && u.xmin > t.xmin)) continue;
           out.push(t);
         }
       }
@@ -307,6 +338,19 @@ class Transaction {
       return;
     }
     if (!tbl) throw new Error(`no such table: ${st.table}`);
+    if (st.kind === 'index') {
+      const c = tbl.columns.find((x) => x.name === st.column);
+      if (!c) throw new Error(`no such column: ${st.column}`);
+      if (c.pk) throw new Error(`column ${st.column} is already the primary key index`);
+      tbl.secondary = tbl.secondary || [];
+      if (tbl.secondary.length && !tbl.secondary.includes(st.column)) {
+        throw new Error('only one secondary index is supported');
+      }
+      if (!tbl.secondary.includes(st.column)) tbl.secondary.push(st.column);
+      tbl.version += 1;
+      this.ops.push({ kind: 'index', table: st.table, column: st.column });
+      return;
+    }
     const pk = tbl.columns.findIndex((c) => c.pk);
     const findVisible = (where) => {
       const preds = Array.isArray(where) ? where : [where];
@@ -438,10 +482,15 @@ export class Database {
       this.nextXid = meta.nextXid;
       this.nextPage = meta.nextPage;
       this.committed = new Set(meta.committed || []);
+      this.savedSecondary = meta.secondary || {};
       this.checkpointLsn = meta.checkpointLsn !== undefined ? meta.checkpointLsn : meta.appliedLsn;
       this.nextLsn = meta.appliedLsn + 1;
     }
     if (existsSync(heapPath)) this._readHeap();
+    for (const [name, cols] of Object.entries(this.savedSecondary || {})) {
+      const t = this.tables.get(name);
+      if (t) t.secondary = cols.slice();
+    }
     if (existsSync(walPath)) this._replayWal();
     this.heapFd = openSync(heapPath, 'a+');
     this.walFd = openSync(walPath, 'a+');
@@ -504,7 +553,15 @@ export class Database {
 
   _applyOp(op) {
     if (op.kind === 'create') {
-      if (!this.tables.has(op.table)) this.tables.set(op.table, { name: op.table, columns: op.columns, tuples: [], version: 0 });
+      if (!this.tables.has(op.table)) this.tables.set(op.table, { name: op.table, columns: op.columns, tuples: [], version: 0, secondary: [] });
+      return;
+    }
+    if (op.kind === 'index') {
+      const t = this.tables.get(op.table);
+      if (t) {
+        t.secondary = t.secondary || [];
+        if (!t.secondary.includes(op.column)) t.secondary.push(op.column);
+      }
       return;
     }
     const tbl = this.tables.get(op.table);
@@ -534,6 +591,8 @@ export class Database {
       appliedLsn: this.appliedLsn, checkpointLsn: this.checkpointLsn,
       nextXid: this.nextXid, nextPage: this.nextPage,
       committed: [...this.committed],
+      secondary: Object.fromEntries([...this.tables].filter(([, t]) => (t.secondary || []).length)
+        .map(([n, t]) => [n, t.secondary])),
     }));
   }
 
@@ -567,7 +626,9 @@ export class Database {
     fsyncSync(this.heapFd);
     this.nextPage = pages.length;
     for (const [table, tbl] of this.tables) {
-      if (tbl.columns.some((c) => c.pk)) this._writeIndex(table);
+      if (!tbl.columns.some((c) => c.pk)) continue;
+      this._writeIndex(table);
+      for (const col of tbl.secondary || []) this._writeIndex(table, col);
     }
   }
 
@@ -622,45 +683,49 @@ export class Database {
   // The primary-key index for a table (created lazily; rebuilt when the table
   // changes). The index never holds visibility state: entries are version
   // chains and the scan filters them with the same snapshot rules as the heap.
-  _index(table) {
+  _index(table, col) {
     const tbl = this.tables.get(table);
     if (!tbl) throw new Error(`no such table: ${table}`);
     const pk = tbl.columns.findIndex((c) => c.pk);
     if (pk < 0) throw new Error(`no primary key on ${table}`);
-    let idx = this.indexes.get(table);
-    if (!idx || idx.pk !== pk) {
-      idx = new KeyIndex(tbl, pk);
-      const loaded = this._loadIndex(table, idx);
-      this.indexSources.set(table, loaded ? 'disk' : 'rebuilt');
-      this.indexes.set(table, idx);
+    const keyCol = col ? tbl.columns.findIndex((c) => c.name === col) : pk;
+    if (keyCol < 0) throw new Error(`no such column: ${col}`);
+    const slot = `${table}\u0000${col || ''}`;
+    let idx = this.indexes.get(slot);
+    if (!idx || idx.keyCol !== keyCol) {
+      idx = new KeyIndex(tbl, keyCol);
+      const loaded = this._loadIndex(table, idx, tbl.columns[keyCol].name);
+      this.indexSources.set(slot, loaded ? 'disk' : 'rebuilt');
+      this.indexes.set(slot, idx);
     }
     return idx;
   }
 
-  // Path of the index page image for a table.
-  indexPath(table) {
-    return join(this.dir, `index-${table}.pages`);
+  // Path of the index page image for a table (primary key index, or the
+  // secondary index on `col`).
+  indexPath(table, col) {
+    return join(this.dir, col ? `index-${table}-${col}.pages` : `index-${table}.pages`);
   }
 
   // Index facts for tests and diagnostics: where the entries came from, how
   // many keys, how many versions.
-  indexStats(table) {
-    const idx = this._index(table);
+  indexStats(table, col) {
+    const idx = this._index(table, col);
     idx._sync();
     let versions = 0;
     for (const k of idx.keys) versions += idx.byKey.get(k).length;
-    return { source: this.indexSources.get(table), keys: idx.keys.length, versions };
+    return { source: this.indexSources.get(`${table}\u0000${col || ''}`), keys: idx.keys.length, versions };
   }
 
   // Write the sorted key map as a page image: page 0 is a JSON header
   // (format, table, pk, appliedLsn, counts, sha256 of the data pages), then
   // one JSON chunk per page. Same table + same ops => same bytes.
-  _writeIndex(table) {
+  _writeIndex(table, col) {
     const tbl = this.tables.get(table);
     if (!tbl) return;
     const pk = tbl.columns.findIndex((c) => c.pk);
     if (pk < 0) return;
-    const idx = this._index(table);
+    const idx = this._index(table, col);
     const chunks = [];
     let entries = [];
     let size = 0;
@@ -680,26 +745,26 @@ export class Database {
     const digest = createHash('sha256').update(data).digest('hex');
     const versions = idx.keys.reduce((n, k) => n + idx.byKey.get(k).length, 0);
     const header = JSON.stringify({
-      format: INDEX_FORMAT, table, pk, appliedLsn: this.appliedLsn,
+      format: INDEX_FORMAT, table, pk, ...(col ? { key: col } : {}), appliedLsn: this.appliedLsn,
       keys: idx.keys.length, versions, pages: chunks.length, digest,
     });
     const hb = Buffer.alloc(PAGE_SIZE, 0);
     Buffer.from(header, 'utf8').copy(hb);
-    const path = this.indexPath(table);
+    const path = this.indexPath(table, col);
     const fd = openSync(path, 'w');
     writeSync(fd, hb, 0, PAGE_SIZE, 0);
     if (data.length > 0) writeSync(fd, data, 0, data.length, PAGE_SIZE);
     fsyncSync(fd);
     closeSync(fd);
-    this.indexSources.set(table, 'disk');
+    this.indexSources.set(`${table}\u0000${col || ''}`, 'disk');
   }
 
   // Try to load the index page image. Returns true only when the file is
   // whole (page multiple), its format matches, its digest matches the data
   // pages, and its appliedLsn equals this database's. Anything else returns
   // false and the caller rebuilds from the heap.
-  _loadIndex(table, idx) {
-    const path = this.indexPath(table);
+  _loadIndex(table, idx, keyName) {
+    const path = this.indexPath(table, keyName === this.tables.get(table).columns[this.tables.get(table).columns.findIndex((c) => c.pk)].name ? undefined : keyName);
     if (!existsSync(path)) return false;
     let buf;
     try { buf = readFileSync(path); } catch { return false; }
@@ -709,6 +774,9 @@ export class Database {
       header = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
     } catch { return false; }
     if (header.format !== INDEX_FORMAT || header.table !== table || header.pk !== idx.pk) return false;
+    const headerKey = header.key !== undefined ? header.key
+      : this.tables.get(table).columns[header.pk]?.name;
+    if (headerKey !== keyName) return false;
     if (header.appliedLsn !== this.appliedLsn) return false;
     const data = buf.subarray(PAGE_SIZE);
     if (header.pages * PAGE_SIZE !== data.length) return false;

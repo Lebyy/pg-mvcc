@@ -102,6 +102,7 @@ SQL subset: `CREATE TABLE (INT|TEXT|BOOL, PRIMARY KEY)`, `INSERT ... VALUES`, `U
 - **Snapshots capture the committed set.** A snapshot copies the set of committed xids at open, so a commit *after* it opens cannot leak into it — that is snapshot isolation, not "read the current list".
 - **First-committer-wins.** Each write records the `xmin` of the version it was based on. At commit, if another committed transaction produced a newer version of that key, commit throws `WRITE_CONFLICT`.
 - **WAL before heap.** Commit appends one JSON line per transaction (`{lsn, xid, commit, ops}`), fsyncs it, then flushes heap pages and `meta.json`. A crash before the WAL fsync leaves nothing; a crash after leaves the whole transaction.
+- **Index pages (slice 5).** Each flush also rewrites `index-<table>.pages`: page 0 is a header (`format: pgmvcc-index-v1`, table, pk, `appliedLsn`, counts, sha256 of the data pages), then sorted key entries with their version chains, zero-padded to whole pages so identical ops give identical bytes. A reopen loads it when the digest and `appliedLsn` match; otherwise (corrupt, truncated, stale, missing) the index is rebuilt from the heap.
 - **Idempotent replay.** On open, records with `lsn <= appliedLsn` are skipped, and an insert/update whose `(xid, values)` is already on the heap is not applied twice — so a crash between the heap flush and the meta write cannot duplicate a row.
 
 ## 🧪 Tests

@@ -1,0 +1,19 @@
+{
+  "name": "pg-mvcc",
+  "version": "0.1.0",
+  "description": "A Postgres-flavoured SQL engine in plain Node.js with real MVCC, a WAL and crash recovery — version chains, snapshots and replay as an inspectable API.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": { ".": "./src/index.js" },
+  "files": ["src", "demo.mjs", "README.md", "LICENSE"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "demo": "node demo.mjs"
+  },
+  "keywords": ["postgres", "mvcc", "wal", "database", "storage-engine", "crash-recovery", "snapshot-isolation", "zero-dependency"],
+  "license": "MIT",
+  "author": "Lebyy",
+  "repository": { "type": "git", "url": "git+https://github.com/Lebyy/pg-mvcc.git" },
+  "dependencies": {}
+}

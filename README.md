@@ -1,0 +1,137 @@
+<div align="center">
+
+<img src="assets/banner.svg" alt="pg-mvcc: a Postgres-flavoured SQL engine in Node.js with MVCC, a write-ahead log and crash recovery" width="100%" />
+
+### 🐘 A SQL engine whose insides you can actually look at
+
+A small **Postgres-flavoured storage engine** in plain Node.js: heap pages, tuple headers with `xmin`/`xmax`, snapshot isolation, first-committer-wins write conflicts, a **write-ahead log**, and a `crash()` hook that keeps committed rows and drops uncommitted ones. Zero runtime dependencies.
+
+[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Runtime dependencies](https://img.shields.io/badge/runtime_dependencies-0-3B82F6?style=for-the-badge)](#-how-it-works)
+[![Tests](https://img.shields.io/badge/tests-5_passing-22D3A6?style=for-the-badge)](#-tests)
+[![License](https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge)](LICENSE)
+[![Status](https://img.shields.io/badge/status-slice_1-FBBF24?style=for-the-badge)](#-scope-and-limits)
+
+[**Demo**](#-the-one-command-demo) · [**API**](#-api) · [**How it works**](#-how-it-works) · [**Limits**](#-scope-and-limits)
+
+</div>
+
+---
+
+## ✨ Why this exists
+
+For running SQL in JS the prior art is huge: **pg-mem** (~3.75M npm downloads/month, 2,376★, a query-level Postgres emulator) and **@electric-sql/pglite** (~202M dl/mo, 16,488★, real Postgres compiled to WASM; numbers pulled 2026-12-26 from the npm downloads API and GitHub). Neither exposes the **storage engine**:
+
+- `pg-mem` has no WAL, no disk, no crash recovery — it is a query-level emulator.
+- `pglite` *is* Postgres, so its internals are Postgres, not inspectable JS, behind a multi-megabyte wasm binary.
+
+`pg-mvcc` is the missing third thing: a **small engine whose version chains, snapshots and WAL replay are ordinary values you can print**. The claim is not SQL compatibility — it is **inspectable MVCC with a recovery test suite**. Honest label: a **subset**, slice 1 of a build (see [Limits](#-scope-and-limits)).
+
+> Demand is **inferred** from prior-art scale, not observed. No user has asked for this yet; the validation notes are in the team repo (see `team/research/validation-gate-lua54-ts.md` §7, 2026-12-26).
+
+## 🎬 The one-command demo
+
+```bash
+node demo.mjs
+```
+
+```text
+snapshot before update : [{"id":1,"name":"ada","balance":100}]
+snapshot after  update : [{"id":1,"name":"ada","balance":60}]
+version chain for id 1 :
+  xmin=2 xmax=3 {"id":1,"name":"ada","balance":100}
+  xmin=3 xmax=0 {"id":1,"name":"ada","balance":60}
+after crash            : [{"id":1,"name":"ada","balance":60}]
+```
+
+Two snapshots, same row, two different answers. The version chain is what the engine actually stores. The uncommitted `INSERT` of `grace` is gone after `crash()`.
+
+## 📦 API
+
+```js
+import { Database } from './src/index.js';
+
+const db = Database.open('/tmp/app.db');
+
+db.exec('CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT, balance INT)');
+db.exec("INSERT INTO accounts VALUES (1, 'ada', 100)");
+
+const before = db.snapshot();                    // pins the committed set + xid
+db.exec('UPDATE accounts SET balance = 60 WHERE id = 1');
+const after = db.snapshot();
+
+before.query('SELECT * FROM accounts');          // [{ id: 1, name: 'ada', balance: 100 }]
+after.query('SELECT * FROM accounts WHERE id = 1'); // [{ id: 1, name: 'ada', balance: 60 }]
+
+db.versions('accounts', 1);                      // [{xmin, xmax, values}, ...] oldest first
+db.query('SELECT * FROM accounts');              // one-shot read at the current xid
+
+const tx = db.transaction();
+tx.exec("INSERT INTO accounts VALUES (2, 'grace', 50)");
+tx.commit();                                      // WAL append → fsync → heap + meta
+// or: tx.rollback()
+
+const recovered = db.crash();                     // kill the process; reopen from disk
+recovered.query('SELECT * FROM accounts');
+```
+
+| Call | What it does |
+|---|---|
+| `Database.open(file)` | create/open a database directory (`file` + `.pgmvcc/`) |
+| `db.exec(sql)` | autocommit statement(s) |
+| `db.transaction()` | `tx.exec(sql)`, `tx.commit()` (throws `WRITE_CONFLICT`), `tx.rollback()` |
+| `db.snapshot()` | a read view pinned at the current xid; `query(sql)` on it |
+| `db.versions(table, pk)` | the version chain for one row, oldest first (`xmin`, `xmax`, `values`) |
+| `db.crash()` | drop in-memory state, reopen from heap + WAL, return the new handle |
+| `db.close()` | fsync and close the file handles |
+
+SQL subset: `CREATE TABLE (INT|TEXT|BOOL, PRIMARY KEY)`, `INSERT ... VALUES`, `UPDATE ... SET ... WHERE col = lit`, `DELETE ... WHERE col = lit`, `SELECT * FROM ... [WHERE col = lit]`, plus `BEGIN`-style transactions via `db.transaction()`.
+
+## 🧠 How it works
+
+<img src="assets/flow.svg" alt="Write path: transaction writes tuple versions, appends a WAL record and fsyncs, then flushes heap pages and metadata; a crash replays only committed WAL records" width="100%" />
+
+- **Tuples, not rows.** Every write appends a tuple `{table, xmin, xmax, values}`. A tuple is visible to a snapshot with `xid` when `xmin` committed and `xmin < xid` and `xmax` is `0`, `>= xid`, or belongs to a transaction not yet committed at snapshot time. The newest visible version of a primary key is the row.
+- **Snapshots capture the committed set.** A snapshot copies the set of committed xids at open, so a commit *after* it opens cannot leak into it — that is snapshot isolation, not "read the current list".
+- **First-committer-wins.** Each write records the `xmin` of the version it was based on. At commit, if another committed transaction produced a newer version of that key, commit throws `WRITE_CONFLICT`.
+- **WAL before heap.** Commit appends one JSON line per transaction (`{lsn, xid, commit, ops}`), fsyncs it, then flushes heap pages and `meta.json`. A crash before the WAL fsync leaves nothing; a crash after leaves the whole transaction.
+- **Idempotent replay.** On open, records with `lsn <= appliedLsn` are skipped, and an insert/update whose `(xid, values)` is already on the heap is not applied twice — so a crash between the heap flush and the meta write cannot duplicate a row.
+
+## 🧪 Tests
+
+```bash
+npm test        # node --test test/*.test.mjs → 5 passing
+```
+
+| Test | What it pins |
+|---|---|
+| `slice 1: a snapshot opened before a commit does not see it` | snapshot isolation across a later commit; `WHERE` returns the right row |
+| `slice 1: two snapshots see different versions of the same row, and the version chain has both` | two visible versions; `xmin`/`xmax` shape of the chain |
+| `slice 1: first-committer-wins — a concurrent update to the same row is a write conflict` | `t2.commit()` throws `WRITE_CONFLICT`; `t1`'s value survives |
+| `slice 1: rollback leaves no row behind` | uncommitted insert is gone |
+| `slice 1: crash mid-transaction recovers committed rows and drops uncommitted ones` | crash recovery + idempotent reopen |
+
+## 🚧 Scope and limits
+
+Honest list for **slice 1** — each of these is a real gap, not a TODO we claim is done:
+
+- **No indexes.** `WHERE` is a full scan over the table's tuples. Slice 3 adds a versioned key index.
+- **No `DELETE` GC / vacuum.** `DELETE` sets `xmax`, but old versions are never reclaimed; the version chain grows forever. Slice 2.
+- **No WAL checkpoint/truncate.** The log grows without bound; every open replays from `lsn 0` (skipping applied ones). Slice 3.
+- **One writer at a time in practice.** Write conflicts are detected at commit, but there is no lock manager, no serializable isolation, and no predicate locking.
+- **No type coercion or constraint checks** beyond the three column types; a bad `INSERT` is a parse error, not a typed error.
+- **`UPDATE`/`DELETE` match on one equality predicate only**; no `AND`/`OR`/ranges, no joins, no aggregates, no `ORDER BY`.
+- **Heap pages are rewritten in full on every commit** — fine for the fixtures here, not a real page manager with a free-space map.
+- **A crash is simulated by closing the handles**, not by a separate process being killed; the WAL path is exercised on reopen, and the uncommitted tuple only ever lived in memory.
+- **`close()` is not crash-safe** in the sense that a real `kill -9` would also drop the OS page cache; fsync is called, so the data on disk is what a replay would read.
+- **Not Postgres.** `pg-mvcc` is a Postgres-*flavoured* model (tuple `xmin`/`xmax`, snapshot visibility) with a tiny SQL surface; it is not wire-compatible and does not speak the protocol.
+
+## 🗺️ Roadmap
+
+1. **slice 1 (done):** heap pages + tuple headers, snapshots, first-committer-wins, WAL + replay, `crash()`, SQL subset, 5 tests.
+2. **slice 2:** `DELETE` + vacuum/GC that does not break a live snapshot; `xmax` by delete; GC drops only versions below the oldest live snapshot.
+3. **slice 3:** WAL checkpoint/truncate + byte-deterministic log; range predicates and a versioned key index whose scan respects snapshot visibility.
+
+## 📄 License
+
+MIT © Lebyy

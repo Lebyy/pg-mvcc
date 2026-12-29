@@ -1,0 +1,439 @@
+// pg-mvcc — a small Postgres-flavoured storage engine in plain Node ESM.
+// Slice 1: heap pages, tuple headers (xmin/xmax), snapshots, first-committer-wins
+// write conflicts, a write-ahead log, and crash recovery.
+//
+// On-disk layout (a directory named after the database file):
+//   heap.pages  — 4096-byte pages, each a JSON array of tuples
+//   wal.log     — one JSON record per line: {lsn, xid, commit, ops}
+//   meta.json   — {appliedLsn, nextXid, nextPage}
+//
+// A tuple is {table, xmin, xmax, values}. A row is visible to a snapshot
+// (xid = nextXid at snapshot time) when xmin < xid and (xmax === 0 || xmax >= xid).
+// Every write is a new tuple version; nothing is overwritten in place.
+
+import {
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  readSync, writeFileSync, writeSync, ftruncateSync, statSync,
+} from 'node:fs';
+import { join } from 'node:path';
+
+export const PAGE_SIZE = 4096;
+
+const TYPES = { INT: 'int', INTEGER: 'int', TEXT: 'text', BOOL: 'bool', BOOLEAN: 'bool' };
+
+function parseLiteral(tok) {
+  const s = tok.trim();
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (s === 'null' || s === 'NULL') return null;
+  if (/^-?\d+$/.test(s)) return Number(s);
+  if (/^'.*'$/.test(s)) return s.slice(1, -1).replace(/''/g, "'");
+  throw new Error(`bad literal: ${s}`);
+}
+
+function splitStatements(sql) {
+  return sql.split(';').map((s) => s.trim()).filter(Boolean);
+}
+
+function parseStatement(sql) {
+  let m;
+  if ((m = /^CREATE\s+TABLE\s+(\w+)\s*\((.*)\)$/i.exec(sql))) {
+    const cols = m[2].split(',').map((c) => c.trim()).filter(Boolean).map((c) => {
+      const parts = c.split(/\s+/);
+      const type = TYPES[parts[1]?.toUpperCase()];
+      if (!type) throw new Error(`unsupported column type: ${parts[1]}`);
+      return { name: parts[0], type, pk: /PRIMARY\s+KEY/i.test(c) };
+    });
+    return { kind: 'create', table: m[1], columns: cols };
+  }
+  if ((m = /^INSERT\s+INTO\s+(\w+)\s+VALUES\s*\((.*)\)$/i.exec(sql))) {
+    return { kind: 'insert', table: m[1], values: m[2].split(',').map(parseLiteral) };
+  }
+  if ((m = /^UPDATE\s+(\w+)\s+SET\s+(.*?)\s+WHERE\s+(\w+)\s*=\s*(.+)$/i.exec(sql))) {
+    const sets = m[2].split(',').map((s) => {
+      const [col, val] = s.split('=');
+      return [col.trim(), parseLiteral(val)];
+    });
+    return { kind: 'update', table: m[1], sets, where: { col: m[3], value: parseLiteral(m[4]) } };
+  }
+  if ((m = /^DELETE\s+FROM\s+(\w+)\s+WHERE\s+(\w+)\s*=\s*(.+)$/i.exec(sql))) {
+    return { kind: 'delete', table: m[1], where: { col: m[2], value: parseLiteral(m[3]) } };
+  }
+  if ((m = /^SELECT\s+\*\s+FROM\s+(\w+)(?:\s+WHERE\s+(\w+)\s*=\s*(.+))?$/i.exec(sql))) {
+    return { kind: 'select', table: m[1], where: m[2] ? { col: m[2], value: parseLiteral(m[3]) } : null };
+  }
+  throw new Error(`unsupported SQL: ${sql}`);
+}
+
+class Snapshot {
+  constructor(db, xid, committed) {
+    this.db = db;
+    this.xid = xid;
+    // capture the committed set at snapshot time: a later commit must not be
+    // visible through this snapshot even though the tuple list is shared
+    this.committed = committed ? new Set(committed) : new Set(db.committed);
+    this._closed = false;
+  }
+  // visible versions of every row in a table, newest version per primary key
+  _rows(table, where) {
+    const tbl = this.db.tables.get(table);
+    if (!tbl) throw new Error(`no such table: ${table}`);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    const out = [];
+    for (const t of tbl.tuples) {
+      if (t.table !== table) continue;
+      if (!this._visible(t)) continue;
+      if (where) {
+        const idx = tbl.columns.findIndex((c) => c.name === where.col);
+        if (idx < 0) throw new Error(`no such column: ${where.col}`);
+        if (t.values[idx] !== where.value) continue;
+      }
+      if (pk >= 0) {
+        // only the newest visible version of a key is the current row
+        const newer = tbl.tuples.some((u) => u !== t && u.table === table && u.values[pk] === t.values[pk]
+          && this._visible(u) && u.xmin > t.xmin);
+        if (newer) continue;
+      }
+      out.push(t);
+    }
+    return out;
+  }
+  _visible(t) {
+    // a tuple is visible only when its creating transaction is COMMITTED and
+    // its xmin precedes this snapshot; an in-flight insert (xmin >= xid) is not
+    return this.committed.has(t.xmin) && t.xmin < this.xid
+      && (t.xmax === 0 || t.xmax >= this.xid || !this.committed.has(t.xmax));
+  }
+  query(sql) {
+    const st = parseStatement(sql);
+    if (st.kind !== 'select') throw new Error('snapshot.query takes SELECT');
+    const tbl = this.db.tables.get(st.table);
+    return this._rows(st.table, st.where).map((t) => {
+      const row = {};
+      tbl.columns.forEach((c, i) => { row[c.name] = t.values[i]; });
+      return row;
+    });
+  }
+  close() { this._closed = true; }
+}
+
+class Transaction {
+  constructor(db) {
+    this.db = db;
+    this.xid = db._allocXid();
+    this.ops = []; // {kind, table, values, pk}
+    this.done = false;
+    this.writes = new Map(); // `${table}\u0000${pk}` -> xmin of version this tx saw/created
+  }
+  exec(sql) {
+    if (this.done) throw new Error('transaction already finished');
+    const st = parseStatement(sql);
+    const tbl = this.db.tables.get(st.table);
+    if (st.kind === 'create') {
+      this.db._createTable(st.table, st.columns);
+      this.ops.push({ kind: 'create', table: st.table, columns: st.columns });
+      return;
+    }
+    if (!tbl) throw new Error(`no such table: ${st.table}`);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    const findVisible = (where) => {
+      const idx = tbl.columns.findIndex((c) => c.name === where.col);
+      if (idx < 0) throw new Error(`no such column: ${where.col}`);
+      return tbl.tuples.filter((t) => t.table === st.table && this._visibleIn(t) && t.values[idx] === where.value
+        && !tbl.tuples.some((u) => u !== t && u.table === st.table && u.values[pk] === t.values[pk]
+          && this._visibleIn(u) && u.xmin > t.xmin));
+    };
+    if (st.kind === 'insert') {
+      const t = { table: st.table, xmin: this.xid, xmax: 0, values: st.values.slice() };
+      tbl.tuples.push(t);
+      this.ops.push({ kind: 'insert', table: st.table, values: st.values.slice() });
+      if (pk >= 0) this.writes.set(`${st.table}\u0000${st.values[pk]}`, { base: 0 });
+      return;
+    }
+    if (st.kind === 'update') {
+      for (const t of findVisible(st.where)) {
+        t.xmax = this.xid;
+        const values = t.values.slice();
+        for (const [col, val] of st.sets) {
+          const ci = tbl.columns.findIndex((c) => c.name === col);
+          if (ci < 0) throw new Error(`no such column: ${col}`);
+          values[ci] = val;
+        }
+        const nt = { table: st.table, xmin: this.xid, xmax: 0, values };
+        tbl.tuples.push(nt);
+        this.ops.push({ kind: 'update', table: st.table, where: st.where, values, oldXmin: t.xmin });
+        if (pk >= 0) this.writes.set(`${st.table}\u0000${t.values[pk]}`, { base: t.xmin });
+      }
+      return;
+    }
+    if (st.kind === 'delete') {
+      for (const t of findVisible(st.where)) {
+        t.xmax = this.xid;
+        this.ops.push({ kind: 'delete', table: st.table, where: st.where, oldXmin: t.xmin });
+        if (pk >= 0) this.writes.set(`${st.table}\u0000${t.values[pk]}`, { base: t.xmin });
+      }
+      return;
+    }
+    throw new Error(`unsupported in transaction: ${sql}`);
+  }
+  _visibleIn(t) {
+    // read-your-own-writes, plus versions committed before us; an xmax set by
+    // a still-uncommitted transaction does not hide the row from us (that is
+    // the concurrent-update case first-committer-wins resolves at commit)
+    return (t.xmin === this.xid || this.db.committed.has(t.xmin)) && t.xmin < this.xid
+      && (t.xmax === 0 || t.xmax >= this.xid || t.xmax === this.xid
+        || !this.db.committed.has(t.xmax));
+  }
+  commit() {
+    if (this.done) throw new Error('transaction already finished');
+    // First-committer-wins: for every row this tx wrote, the newest committed
+    // version must still be the one this transaction saw (or wrote itself).
+    for (const [key, w] of this.writes) {
+      const [table, pkVal] = key.split('\u0000');
+      const tbl = this.db.tables.get(table);
+      const pk = tbl.columns.findIndex((c) => c.pk);
+      // first-committer-wins: if another committed transaction produced a
+      // version of this key newer than the one we based our write on, we lost
+      const newer = tbl.tuples.some((t) => t.table === table && t.values[pk] === parseLiteral(pkVal)
+        && this.db.committed.has(t.xmin) && t.xmin > w.base && t.xmin !== this.xid);
+      if (newer) throw new Error(`WRITE_CONFLICT on ${table} ${pkVal}`);
+    }
+    this.db._commit(this);
+    this.done = true;
+  }
+  rollback() {
+    if (this.done) throw new Error('transaction already finished');
+    this.db._rollback(this);
+    this.done = true;
+  }
+}
+
+export class Database {
+  static open(file) {
+    const db = new Database(file);
+    db._load();
+    return db;
+  }
+
+  constructor(file) {
+    this.file = file;
+    this.dir = file.replace(/\.db$/, '') + '.pgmvcc';
+    this.tables = new Map(); // name -> {columns, tuples}
+    this.nextXid = 1;
+    this.nextLsn = 1;
+    this.nextPage = 0;
+    this.appliedLsn = 0;
+    this.committed = new Set(); // xids of committed transactions
+    this.walFd = null;
+    this.heapFd = null;
+    this._open = false;
+  }
+
+  // ---- lifecycle -------------------------------------------------------
+
+  _load() {
+    mkdirSync(this.dir, { recursive: true });
+    const metaPath = join(this.dir, 'meta.json');
+    const heapPath = join(this.dir, 'heap.pages');
+    const walPath = join(this.dir, 'wal.log');
+    this.metaPath = metaPath;
+    this.heapPath = heapPath;
+    this.walPath = walPath;
+    if (existsSync(metaPath)) {
+      const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+      this.appliedLsn = meta.appliedLsn;
+      this.nextXid = meta.nextXid;
+      this.nextPage = meta.nextPage;
+      this.committed = new Set(meta.committed || []);
+      this.nextLsn = meta.appliedLsn + 1;
+    }
+    if (existsSync(heapPath)) this._readHeap();
+    if (existsSync(walPath)) this._replayWal();
+    this.heapFd = openSync(heapPath, 'a+');
+    this.walFd = openSync(walPath, 'a+');
+    this._open = true;
+  }
+
+  _readHeap() {
+    const buf = readFileSync(this.heapPath);
+    const pages = Math.floor(buf.length / PAGE_SIZE);
+    for (let p = 0; p < pages; p++) {
+      const chunk = buf.subarray(p * PAGE_SIZE, (p + 1) * PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim();
+      if (!chunk) continue;
+      const rec = JSON.parse(chunk);
+      for (const t of rec.tuples) {
+        if (!this.tables.has(rec.table)) this.tables.set(rec.table, { columns: rec.columns, tuples: [] });
+        this.tables.get(rec.table).tuples.push(t);
+      }
+    }
+  }
+
+  _replayWal() {
+    const lines = readFileSync(this.walPath, 'utf8').split('\n').filter(Boolean);
+    for (const line of lines) {
+      const rec = JSON.parse(line);
+      if (rec.lsn <= this.appliedLsn) continue;
+      if (!rec.commit) continue; // uncommitted transaction: dropped on crash
+      for (const op of rec.ops) this._applyOp(op);
+      this.committed.add(rec.xid);
+      this.appliedLsn = rec.lsn;
+      this.nextLsn = Math.max(this.nextLsn, rec.lsn + 1);
+      this.nextXid = Math.max(this.nextXid, rec.xid + 1);
+    }
+    this._writeMeta();
+  }
+
+  _applyOp(op) {
+    if (op.kind === 'create') {
+      if (!this.tables.has(op.table)) this.tables.set(op.table, { columns: op.columns, tuples: [] });
+      return;
+    }
+    const tbl = this.tables.get(op.table);
+    if (!tbl) throw new Error(`WAL references unknown table: ${op.table}`);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    if (op.kind === 'insert') {
+      // idempotent replay: a crash between the heap flush and the meta write
+      // must not insert the same record twice
+      const dup = tbl.tuples.some((t) => t.table === op.table && t.xmin === op.xid
+        && JSON.stringify(t.values) === JSON.stringify(op.values));
+      if (!dup) tbl.tuples.push({ table: op.table, xmin: op.xid, xmax: 0, values: op.values });
+    } else if (op.kind === 'update') {
+      const old = tbl.tuples.find((t) => t.table === op.table && t.xmin === op.oldXmin && t.xmax === op.xid);
+      if (old) old.xmax = op.xid;
+      const dup = tbl.tuples.some((t) => t.table === op.table && t.xmin === op.xid
+        && JSON.stringify(t.values) === JSON.stringify(op.values));
+      if (!dup) tbl.tuples.push({ table: op.table, xmin: op.xid, xmax: 0, values: op.values });
+    } else if (op.kind === 'delete') {
+      const old = tbl.tuples.find((t) => t.table === op.table && t.xmin === op.oldXmin && t.xmax === op.xid);
+      if (old) old.xmax = op.xid;
+    }
+    void pk;
+  }
+
+  _writeMeta() {
+    writeFileSync(this.metaPath, JSON.stringify({
+      appliedLsn: this.appliedLsn, nextXid: this.nextXid, nextPage: this.nextPage,
+      committed: [...this.committed],
+    }));
+  }
+
+  _flushHeap() {
+    // rewrite the page file from the current tuple set, then fsync
+    const pages = [];
+    for (const [table, tbl] of this.tables) {
+      let tuples = [];
+      let size = 0;
+      for (const t of tbl.tuples) {
+        const rec = { table, columns: tbl.columns, tuples: [t] };
+        const s = JSON.stringify(rec).length + 1;
+        if (size + s > PAGE_SIZE - 8 && tuples.length > 0) {
+          pages.push(JSON.stringify({ table, columns: tbl.columns, tuples }));
+          tuples = [];
+          size = 0;
+        }
+        tuples.push(t);
+        size += s;
+      }
+      if (tuples.length > 0) pages.push(JSON.stringify({ table, columns: tbl.columns, tuples }));
+    }
+    ftruncateSync(this.heapFd, 0);
+    let offset = 0;
+    for (const p of pages) {
+      const b = Buffer.alloc(PAGE_SIZE, 0);
+      Buffer.from(p, 'utf8').copy(b);
+      writeSync(this.heapFd, b, 0, PAGE_SIZE, offset);
+      offset += PAGE_SIZE;
+    }
+    fsyncSync(this.heapFd);
+    this.nextPage = pages.length;
+  }
+
+  _appendWal(rec) {
+    writeSync(this.walFd, JSON.stringify(rec) + '\n', null, 'utf8');
+    fsyncSync(this.walFd);
+  }
+
+  // ---- public API ------------------------------------------------------
+
+  exec(sql) {
+    const tx = new Transaction(this);
+    for (const st of splitStatements(sql)) tx.exec(st);
+    tx.commit();
+  }
+
+  transaction() {
+    return new Transaction(this);
+  }
+
+  snapshot() {
+    return new Snapshot(this, this.nextXid, this.committed);
+  }
+
+  // Autocommit read: a one-shot snapshot at the current xid.
+  query(sql) {
+    return new Snapshot(this, this.nextXid, this.committed).query(sql);
+  }
+
+  // The version chain for one primary-key row, oldest first.
+  versions(table, id) {
+    const tbl = this.tables.get(table);
+    if (!tbl) throw new Error(`no such table: ${table}`);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    if (pk < 0) throw new Error(`table ${table} has no primary key`);
+    return tbl.tuples
+      .filter((t) => t.table === table && t.values[pk] === id)
+      .sort((a, b) => a.xmin - b.xmin || a.xmax - b.xmax)
+      .map((t) => ({
+        xmin: t.xmin, xmax: t.xmax,
+        values: Object.fromEntries(tbl.columns.map((c, i) => [c.name, t.values[i]])),
+      }));
+  }
+
+  // Kill the process without a clean shutdown: in-memory state is gone and
+  // only what was fsynced to the heap and WAL is left. Returns a new handle.
+  crash() {
+    this.close();
+    return Database.open(this.file);
+  }
+
+  close() {
+    if (!this._open) return;
+    try { fsyncSync(this.heapFd); } catch { /* already gone */ }
+    closeSync(this.heapFd);
+    closeSync(this.walFd);
+    this._open = false;
+  }
+
+  // ---- internals -------------------------------------------------------
+
+  _allocXid() {
+    return this.nextXid++;
+  }
+
+  _createTable(name, columns) {
+    if (this.tables.has(name)) throw new Error(`table exists: ${name}`);
+    this.tables.set(name, { columns, tuples: [] });
+  }
+
+  _commit(tx) {
+    // the transaction's ops were already applied to in-memory tuples at exec
+    // time (read-your-own-writes); commit writes the WAL record, fsyncs, then
+    // the heap + meta. A crash before the WAL fsync leaves nothing visible.
+    const lsn = this.nextLsn++;
+    this._appendWal({ lsn, xid: tx.xid, commit: true, ops: tx.ops.map((op) => ({ ...op, xid: tx.xid })) });
+    this.committed.add(tx.xid);
+    this.appliedLsn = lsn;
+    this._flushHeap();
+    this._writeMeta();
+  }
+
+  _rollback(tx) {
+    // remove every version this transaction created and restore the xmax it set
+    for (const tbl of this.tables.values()) {
+      tbl.tuples = tbl.tuples.filter((t) => t.xmin !== tx.xid);
+      for (const t of tbl.tuples) if (t.xmax === tx.xid) t.xmax = 0;
+    }
+  }
+}
+
+export default Database;

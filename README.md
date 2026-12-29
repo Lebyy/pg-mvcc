@@ -8,9 +8,9 @@ A small **Postgres-flavoured storage engine** in plain Node.js: heap pages, tupl
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Runtime dependencies](https://img.shields.io/badge/runtime_dependencies-0-3B82F6?style=for-the-badge)](#-how-it-works)
-[![Tests](https://img.shields.io/badge/tests-10_passing-22D3A6?style=for-the-badge)](#-tests)
+[![Tests](https://img.shields.io/badge/tests-15_passing-22D3A6?style=for-the-badge)](#-tests)
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge)](LICENSE)
-[![Status](https://img.shields.io/badge/status-slice_2-FBBF24?style=for-the-badge)](#-scope-and-limits)
+[![Status](https://img.shields.io/badge/status-slice_3-FBBF24?style=for-the-badge)](#-scope-and-limits)
 
 [**Demo**](#-the-one-command-demo) · [**API**](#-api) · [**How it works**](#-how-it-works) · [**Limits**](#-scope-and-limits)
 
@@ -84,6 +84,8 @@ recovered.query('SELECT * FROM accounts');
 | `db.versions(table, pk)` | the version chain for one row, oldest first (`xmin`, `xmax`, `values`) |
 | `db.vacuum()` | drop superseded versions no live snapshot can see; returns the count dropped (idempotent) |
 | `db.oldestLiveXid()` | the xid below which vacuum never drops |
+| `db.checkpoint()` | flush heap + meta, set `checkpointLsn = appliedLsn`, truncate `wal.log` to 0 bytes, fsync; returns the number of WAL records folded in |
+| `db.checkpointLsn` | highest LSN whose records are durable in the heap; a restart replays only `lsn > checkpointLsn` |
 | `db.crash()` | drop in-memory state, reopen from heap + WAL, return the new handle |
 | `db.close()` | fsync and close the file handles |
 
@@ -117,14 +119,19 @@ npm test        # node --test test/*.test.mjs → 10 passing
 | `slice 2: re-running vacuum is idempotent` | second `vacuum()` returns 0 and the chain is byte-identical |
 | `slice 2: a row created and deleted in the same transaction leaves no version` | net-zero txn leaves no tuple and no replayable insert |
 | `slice 2: versions() after GC returns the surviving chain with the deleted version xmax set` | tombstone survives; superseded version dropped |
+| `slice 3: checkpoint advances the recorded checkpoint LSN and a restart replays only the suffix after it` | `checkpointLsn` rises; post-checkpoint writes replay; WAL holds only `lsn > checkpointLsn` |
+| `slice 3: the truncated prefix is gone from the segment file (byte size drops)` | `wal.log` shrinks from >0 bytes to 0 after a full checkpoint; rows survive a restart |
+| `slice 3: a crash mid-sequence recovers the same row set as a clean run` | checkpoint in the middle, one more write, `crash()` → identical rows to a clean run |
+| `slice 3: replaying a fully-checkpointed WAL yields zero ops and does not duplicate rows` | empty segment, `checkpointLsn` preserved, row count stable across two reopens |
+| `slice 3: an open snapshot older than the checkpoint keeps its versions readable` | snapshot still sees the pre-update version after `checkpoint()` and after a restart |
 
 ## 🚧 Scope and limits
 
-Honest list for **slice 1** — each of these is a real gap, not a TODO we claim is done:
+Honest list for **slice 3** — each of these is a real gap, not a TODO we claim is done:
 
 - **No indexes.** `WHERE` is a full scan over the table's tuples. Slice 3 adds a versioned key index.
 - **`DELETE` + vacuum exist (slice 2)** — `DELETE` sets `xmax`; `vacuum()` drops superseded versions whose `xmax` is below the oldest live snapshot (0 while a snapshot is open, drops after it closes; idempotent; the newest version / tombstone always survives; a row created and deleted in one transaction leaves no version). Still missing: **no automatic vacuum** (the caller runs it), no free-space map, and `vacuum()` rewrites the whole heap file.
-- **No WAL checkpoint/truncate.** The log grows without bound; every open replays from `lsn 0` (skipping applied ones). Slice 3.
+- **WAL checkpoint/truncate exists (slice 3), with real gaps.** `checkpoint()` flushes the heap + meta, records `checkpointLsn = appliedLsn`, truncates `wal.log` to 0 bytes and fsyncs; a restart replays only records with `lsn > checkpointLsn` (none once truncated), so replay is idempotent and yields zero ops on a fully-checkpointed log. Open snapshots are unaffected because the heap keeps every version. Still missing: **the caller must run `checkpoint()`** (no background checkpointer, no WAL size trigger), **no free-space map**, **the heap is rewritten in full** on checkpoint/vacuum, and the log is a single segment — no archives, no replication, no byte-deterministic log format, and still **not wire-compatible** with Postgres.
 - **One writer at a time in practice.** Write conflicts are detected at commit, but there is no lock manager, no serializable isolation, and no predicate locking.
 - **No type coercion or constraint checks** beyond the three column types; a bad `INSERT` is a parse error, not a typed error.
 - **`UPDATE`/`DELETE` match on one equality predicate only**; no `AND`/`OR`/ranges, no joins, no aggregates, no `ORDER BY`.
@@ -137,7 +144,8 @@ Honest list for **slice 1** — each of these is a real gap, not a TODO we claim
 
 1. **slice 1 (done):** heap pages + tuple headers, snapshots, first-committer-wins, WAL + replay, `crash()`, SQL subset, 5 tests.
 2. **slice 2 (done):** `DELETE` sets `xmax`; `vacuum()` GCs only versions below the oldest live snapshot, idempotent, tombstones survive, net-zero transactions leave no version; 10 tests.
-3. **slice 3:** WAL checkpoint/truncate + byte-deterministic log; range predicates and a versioned key index whose scan respects snapshot visibility.
+3. **slice 3 (done):** `checkpoint()` flushes heap + meta, records `checkpointLsn`, truncates `wal.log`; restart replays only the suffix; crash mid-sequence matches a clean run; open snapshots keep their versions; 15 tests.
+4. **slice 4:** range predicates + a versioned key index whose scan respects snapshot visibility; byte-deterministic log.
 
 ## 📄 License
 

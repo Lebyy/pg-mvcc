@@ -237,6 +237,7 @@ export class Database {
     this.nextLsn = 1;
     this.nextPage = 0;
     this.appliedLsn = 0;
+    this.checkpointLsn = 0; // everything up to this lsn is durable in the heap
     this.committed = new Set(); // xids of committed transactions
     this.liveSnapshots = new Set(); // snapshots that pin a read xid for vacuum()
     this.walFd = null;
@@ -260,6 +261,7 @@ export class Database {
       this.nextXid = meta.nextXid;
       this.nextPage = meta.nextPage;
       this.committed = new Set(meta.committed || []);
+      this.checkpointLsn = meta.checkpointLsn !== undefined ? meta.checkpointLsn : meta.appliedLsn;
       this.nextLsn = meta.appliedLsn + 1;
     }
     if (existsSync(heapPath)) this._readHeap();
@@ -327,7 +329,8 @@ export class Database {
 
   _writeMeta() {
     writeFileSync(this.metaPath, JSON.stringify({
-      appliedLsn: this.appliedLsn, nextXid: this.nextXid, nextPage: this.nextPage,
+      appliedLsn: this.appliedLsn, checkpointLsn: this.checkpointLsn,
+      nextXid: this.nextXid, nextPage: this.nextPage,
       committed: [...this.committed],
     }));
   }
@@ -445,6 +448,23 @@ export class Database {
       this._writeMeta();
     }
     return dropped;
+  }
+
+  // Checkpoint: flush the heap + meta so every applied record is durable, then
+  // truncate the WAL segment. `checkpointLsn` records the boundary, so a
+  // restart replays only records after it (and finds none once truncated).
+  // Returns the number of WAL records folded into the heap. Open snapshots are
+  // unaffected: the heap keeps every version, only the log is shortened.
+  checkpoint() {
+    const lines = existsSync(this.walPath)
+      ? readFileSync(this.walPath, 'utf8').split('\n').filter(Boolean)
+      : [];
+    this._flushHeap();
+    this.checkpointLsn = this.appliedLsn;
+    this._writeMeta();
+    ftruncateSync(this.walFd, 0);
+    fsyncSync(this.walFd);
+    return lines.length;
   }
 
   // Kill the process without a clean shutdown: in-memory state is gone and

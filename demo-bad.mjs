@@ -24,7 +24,7 @@ const bad = [
   // a HAVING branch that is not an aggregate comparison
   ["SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING COUNT(*) > 1 OR dept = 'eng'", /HAVING needs an aggregate comparison/],
   // join and SQL forms still out of scope
-  ['SELECT COUNT(*) AS n FROM dept d RIGHT JOIN people p ON p.dept_id = d.id', /only INNER or LEFT JOIN are supported: RIGHT JOIN/],
+  ['SELECT COUNT(*) AS n FROM dept d CROSS JOIN people p ON p.dept_id = d.id', /only INNER, LEFT, RIGHT or FULL JOIN are supported: CROSS JOIN/],
   ['SELECT COUNT(*) AS n FROM dept d LEFT JOIN people p USING (dept_id)', /USING is not supported/],
   ['SELECT COUNT(DISTINCT dept) AS n FROM people', /COUNT\(DISTINCT \.\.\.\) is not supported/],
   ['SELECT dept, COUNT(*) OVER () AS n FROM people', /window functions are not supported/],

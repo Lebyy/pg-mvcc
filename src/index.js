@@ -415,8 +415,8 @@ function parseStatement(sql) {
     if (jm) {
       const after = jm[1];
       const kind = (jm[2] || 'INNER').toUpperCase();
-      if (kind !== 'INNER' && kind !== 'LEFT') throw new Error(`only INNER or LEFT JOIN are supported: ${kind} JOIN`);
-      const j2 = /^\s*(?:(?:INNER|LEFT)\s+)?(?:OUTER\s+)?JOIN\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?\s+ON\s+([\s\S]+)$/i.exec(after);
+      if (!['INNER', 'LEFT', 'RIGHT', 'FULL'].includes(kind)) throw new Error(`only INNER, LEFT, RIGHT or FULL JOIN are supported: ${kind} JOIN`);
+      const j2 = /^\s*(?:(?:INNER|LEFT|RIGHT|FULL)\s+)?(?:OUTER\s+)?JOIN\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?\s+ON\s+([\s\S]+)$/i.exec(after);
       if (!j2) {
         if (/\bUSING\b/i.test(after)) throw new Error('USING is not supported');
         throw new Error('JOIN needs ON <left column> = <right column>');
@@ -439,7 +439,7 @@ function parseStatement(sql) {
       const leftName = leftAlias || leftTable;
       const rightName = rightAlias || table2;
       if (leftName === rightName) throw new Error(`duplicate table alias: ${leftName}`);
-      join = { table: table2, alias: rightAlias, kind: kind === 'LEFT' ? 'left' : 'inner', on: [onm[1], onm[2]] };
+      join = { table: table2, alias: rightAlias, kind: kind.toLowerCase(), on: [onm[1], onm[2]] };
       rest = jparts.filter((c) => c.kind !== 'head').map((c) => ` ${c.text}`).join(' ');
       // rebuild the clause text as "WHERE ...", "ORDER BY ...", etc.
       const kw = { where: 'WHERE', group: 'GROUP BY', having: 'HAVING', order: 'ORDER BY', limit: 'LIMIT' };
@@ -867,11 +867,13 @@ class Snapshot {
     if (a.side.qual === b.side.qual) throw new Error(`join must connect ${sides[0].qual} and ${sides[1].qual}`);
     const leftKey = a.side === sides[0] ? a : b;
     const rightKey = a.side === sides[0] ? b : a;
-    const leftRows = this._rows(st.table, leftWhere.length ? leftWhere : null);
-    // For an INNER JOIN a right-side WHERE may filter the right scan (same
-    // result, fewer rows). For a LEFT JOIN it must run after the join, or a
-    // NULL-filled row would survive a predicate its right side never met.
-    const rightScanWhere = st.join.kind === 'left' ? null : (rightWhere.length ? rightWhere : null);
+    const outer = st.join.kind === 'left' || st.join.kind === 'right' || st.join.kind === 'full';
+    const leftRows = this._rows(st.table, !outer && leftWhere.length ? leftWhere : null);
+    // For an INNER JOIN both sides' WHERE may filter their own scan (same
+    // result, fewer rows). For an outer join a predicate must run after the
+    // join, or a NULL-filled row would survive a predicate its missing side
+    // never met: RIGHT keeps unmatched right rows, FULL keeps both sides.
+    const rightScanWhere = outer ? null : (rightWhere.length ? rightWhere : null);
     let rightRows = this._rows(st.join.table, rightScanWhere);
     // nested loop: for each left row scan the right rows and compare the keys
     const leftQual = sides[0].qual;
@@ -891,19 +893,36 @@ class Snapshot {
       // LEFT JOIN: an unmatched left row is kept once, with every right
       // column NULL. NULL-fill covers the right side only; the left values
       // are the real row values.
-      if (!matched && st.join.kind === 'left') {
+      if (!matched && (st.join.kind === 'left' || st.join.kind === 'full')) {
         joined.push({ [leftQual]: lt, [rightQual]: null });
       }
     }
-    // a right-side WHERE on a LEFT JOIN is a predicate over the joined row
-    if (st.join.kind === 'left' && rightWhere.length) {
-      for (let i = joined.length - 1; i >= 0; i--) {
-        const rt = joined[i][rightQual];
-        const keep = rightWhere.every((w) => {
-          const ci = rtbl.columns.findIndex((c) => c.name === w.col);
-          return matchPredicate(rt ? rt.values[ci] : null, w);
+    // RIGHT/FULL: a right row that matched no left row is kept once, with
+    // every left column NULL — the exact mirror of the LEFT NULL-fill.
+    if (st.join.kind === 'right' || st.join.kind === 'full') {
+      for (const rt of rightRows) {
+        const rv = rt.values[rightKey.idx];
+        const matched = leftRows.some((lt) => {
+          const lv = lt.values[leftKey.idx];
+          return !(lv === null || rv === null || lv === undefined || rv === undefined) && compare(lv, rv) === 0;
         });
-        if (!keep) joined.splice(i, 1);
+        if (!matched) joined.push({ [leftQual]: null, [rightQual]: rt });
+      }
+    }
+    // WHERE on an outer join is a predicate over the joined row, evaluated
+    // after the NULL-fill so a NULL-filled side fails it unless it matches
+    if (outer) {
+      for (let i = joined.length - 1; i >= 0; i--) {
+        const j = joined[i];
+        const keepL = leftWhere.every((w) => {
+          const ci = tbl.columns.findIndex((c) => c.name === w.col);
+          return matchPredicate(j[leftQual] ? j[leftQual].values[ci] : null, w);
+        });
+        const keepR = rightWhere.every((w) => {
+          const ci = rtbl.columns.findIndex((c) => c.name === w.col);
+          return matchPredicate(j[rightQual] ? j[rightQual].values[ci] : null, w);
+        });
+        if (!keepL || !keepR) joined.splice(i, 1);
       }
     }
     // GROUP BY / aggregates over the joined rows: same rules as the

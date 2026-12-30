@@ -149,12 +149,8 @@ test('slice 17: self-join still rejects the join forms that stay out', () => {
   const db = Database.open(fresh('self-out'));
   seed(db);
   const base = 'SELECT a.name FROM emp a JOIN emp b ON a.manager_id = b.id';
-  assert.throws(() => db.query('SELECT a.name FROM emp a RIGHT JOIN emp b ON a.manager_id = b.id'),
-    /only INNER or LEFT JOIN are supported: RIGHT JOIN/);
-  assert.throws(() => db.query('SELECT a.name FROM emp a FULL JOIN emp b ON a.manager_id = b.id'),
-    /only INNER or LEFT JOIN are supported: FULL JOIN/);
   assert.throws(() => db.query('SELECT a.name FROM emp a CROSS JOIN emp b'),
-    /only INNER or LEFT JOIN are supported: CROSS JOIN/);
+    /only INNER, LEFT, RIGHT or FULL JOIN are supported: CROSS JOIN/);
   assert.throws(() => db.query('SELECT a.name FROM emp a JOIN emp b ON a.manager_id = b.id JOIN emp c ON c.id = a.id'),
     /only a two-table JOIN is supported/);
   assert.throws(() => db.query('SELECT a.name FROM emp a LEFT JOIN emp b USING (manager_id)'),

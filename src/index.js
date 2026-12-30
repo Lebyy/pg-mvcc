@@ -91,7 +91,56 @@ function compareKey(a, b) {
   return a.length - b.length;
 }
 
+// Sort order for ORDER BY: NULLs sort last for ASC and, because DESC simply
+// negates the comparison, first for DESC. Two NULLs are equal.
+function compareOrder(a, b) {
+  const an = a === null || a === undefined;
+  const bn = b === null || b === undefined;
+  if (an && bn) return 0;
+  if (an) return 1;
+  if (bn) return -1;
+  return compare(a, b);
+}
+
+// Split the tail of a SELECT (after the table name) into WHERE / ORDER BY /
+// LIMIT clauses, ignoring keywords inside single-quoted literals.
+function splitSelectClauses(rest) {
+  const parts = [];
+  let kind = null;
+  let buf = '';
+  let i = 0;
+  const push = () => { if (kind) parts.push({ kind, text: buf.trim() }); buf = ''; };
+  while (i < rest.length) {
+    const ch = rest[i];
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < rest.length) {
+        if (rest[j] === "'" && rest[j + 1] === "'") { j += 2; continue; }
+        if (rest[j] === "'") break;
+        j++;
+      }
+      buf += rest.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (kind === null || /\s/.test(rest[i - 1] || ' ')) {
+      const tail = rest.slice(i);
+      let mm;
+      if ((mm = /^WHERE\b/i.exec(tail))) { push(); kind = 'where'; i += mm[0].length; buf = ''; continue; }
+      if ((mm = /^ORDER\s+BY\b/i.exec(tail))) { push(); kind = 'order'; i += mm[0].length; buf = ''; continue; }
+      if ((mm = /^LIMIT\b/i.exec(tail))) { push(); kind = 'limit'; i += mm[0].length; buf = ''; continue; }
+    }
+    buf += ch;
+    i++;
+  }
+  push();
+  return parts;
+}
+
 function matchPredicate(v, p) {
+  // SQL three-valued logic: any comparison with NULL is unknown, so the row
+  // does not match (IS NULL / IS NOT NULL are not in the SQL surface yet).
+  if (v === null || v === undefined || p.value === null) return false;
   const c = compare(v, p.value);
   switch (p.op) {
     case 'eq': return c === 0;
@@ -137,8 +186,33 @@ function parseStatement(sql) {
     if (!columns.length || columns.some((c) => !/^\w+$/.test(c))) throw new Error(`bad index column list: ${m[2]}`);
     return { kind: 'index', table: m[1], columns };
   }
-  if ((m = /^SELECT\s+\*\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+))?$/i.exec(sql))) {
-    return { kind: 'select', table: m[1], where: m[2] ? parseWhere(m[2]) : null };
+  if ((m = /^SELECT\s+([\s\S]+?)\s+FROM\s+(\w+)([\s\S]*)$/i.exec(sql))) {
+    const proj = m[1].trim();
+    const table = m[2];
+    const clauses = splitSelectClauses(m[3] || '');
+    let agg = null;
+    if (proj !== '*') {
+      const am = /^(COUNT|SUM|MIN|MAX)\s*\(\s*(\*|\w+)\s*\)$/i.exec(proj);
+      if (!am) throw new Error(`unsupported SQL: ${sql}`);
+      agg = { fn: am[1].toUpperCase(), col: am[2] === '*' ? null : am[2] };
+      if (agg.fn !== 'COUNT' && agg.col === null) throw new Error(`unsupported SQL: ${sql}`);
+    }
+    const st = { kind: 'select', table, where: null, order: null, limit: null, agg };
+    for (const c of clauses) {
+      if (c.kind === 'where') {
+        if (!c.text) throw new Error(`unsupported SQL: ${sql}`);
+        st.where = parseWhere(c.text);
+      } else if (c.kind === 'order') {
+        const om = /^(\w+)(?:\s+(ASC|DESC))?$/i.exec(c.text);
+        if (!om) throw new Error(`unsupported ORDER BY: ${c.text}`);
+        st.order = { col: om[1], dir: (om[2] || 'ASC').toUpperCase() };
+      } else if (c.kind === 'limit') {
+        if (!/^\d+$/.test(c.text)) throw new Error(`bad LIMIT: ${c.text}`);
+        st.limit = Number(c.text);
+      }
+    }
+    if (agg && st.order) throw new Error('ORDER BY with an aggregate is not supported');
+    return st;
   }
   throw new Error(`unsupported SQL: ${sql}`);
 }
@@ -398,11 +472,52 @@ class Snapshot {
     const st = parseStatement(sql);
     if (st.kind !== 'select') throw new Error('snapshot.query takes SELECT');
     const tbl = this.db.tables.get(st.table);
-    return this._rows(st.table, st.where).map((t) => {
+    let rows = this._rows(st.table, st.where);
+    if (st.order) {
+      const ci = tbl.columns.findIndex((c) => c.name === st.order.col);
+      if (ci < 0) throw new Error(`no such column: ${st.order.col}`);
+      const pk = tbl.columns.findIndex((c) => c.pk);
+      const dir = st.order.dir === 'DESC' ? -1 : 1;
+      // full in-memory sort of the surviving rows; the index (if any) only
+      // narrowed which rows were read, the ordering itself is not an index
+      // merge. Ties break on the primary key ascending.
+      rows = [...rows].sort((a, b) => {
+        const c = compareOrder(a.values[ci], b.values[ci]);
+        if (c !== 0) return c * dir;
+        return pk >= 0 ? compare(a.values[pk], b.values[pk]) : 0;
+      });
+    }
+    if (st.limit !== null) rows = rows.slice(0, st.limit);
+    if (st.agg) return [this._aggregate(tbl, rows, st.agg)];
+    return rows.map((t) => {
       const row = {};
       tbl.columns.forEach((c, i) => { row[c.name] = t.values[i]; });
       return row;
     });
+  }
+  // One aggregate over the visible rows: COUNT(*) counts rows, COUNT(col) /
+  // SUM / MIN / MAX ignore NULLs; SUM requires numbers; an empty set gives
+  // COUNT 0 and NULL for the others.
+  _aggregate(tbl, rows, agg) {
+    const name = agg.fn.toLowerCase() === 'count' ? 'count' : agg.fn.toLowerCase();
+    if (agg.col === null) return { [name]: rows.length };
+    const ci = tbl.columns.findIndex((c) => c.name === agg.col);
+    if (ci < 0) throw new Error(`no such column: ${agg.col}`);
+    const vals = rows.map((t) => t.values[ci]).filter((v) => v !== null && v !== undefined);
+    if (agg.fn === 'COUNT') return { count: vals.length };
+    if (agg.fn === 'SUM') {
+      for (const v of vals) {
+        if (typeof v !== 'number') throw new Error(`SUM requires numeric values: ${agg.col}`);
+      }
+      return { sum: vals.length ? vals.reduce((a, b) => a + b, 0) : null };
+    }
+    if (!vals.length) return { [name]: null };
+    let best = vals[0];
+    for (const v of vals) {
+      const c = compare(v, best);
+      if (agg.fn === 'MIN' ? c < 0 : c > 0) best = v;
+    }
+    return { [name]: best };
   }
   close() {
     this._closed = true;
@@ -968,7 +1083,7 @@ export class Database {
     const st = parseStatement(sql);
     if (st.kind !== 'select') throw new Error('explain takes SELECT');
     const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, st.where);
-    return { plan: plan.plan, column: plan.column };
+    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null };
   }
 
   // The xid below which no live snapshot can see: the smallest open snapshot

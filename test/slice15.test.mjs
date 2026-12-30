@@ -167,8 +167,9 @@ test('slice 15: bad grouped-join forms keep named errors', () => {
     /only INNER or LEFT JOIN are supported: FULL JOIN/);
   assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp e CROSS JOIN dept d'),
     /only INNER or LEFT JOIN are supported: CROSS JOIN/);
-  assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp a JOIN emp b ON a.dept_id = b.id'),
-    /self-join is not supported: emp/);
+  // self-join with distinct aliases became a feature in slice 17; without aliases it is named
+  assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp JOIN emp ON emp.dept_id = emp.id'),
+    /self-join needs distinct aliases: emp/);
   assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp e JOIN dept d ON e.dept_id = d.id JOIN dept d2 ON d2.id = e.dept_id'),
     /only a two-table JOIN is supported/);
   assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp e LEFT JOIN dept d USING (dept_id)'),

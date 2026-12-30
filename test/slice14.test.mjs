@@ -182,8 +182,9 @@ test('slice 14: bad alias and join forms keep named errors', () => {
     /only a two-table JOIN is supported/);
   assert.throws(() => db.query('SELECT * FROM emp e LEFT JOIN dept d USING (dept_id)'),
     /USING is not supported/);
-  assert.throws(() => db.query('SELECT * FROM emp a JOIN emp b ON a.dept_id = b.id'),
-    /self-join is not supported: emp/);
+  // self-join with distinct aliases became a feature in slice 17; without aliases it is named
+  assert.throws(() => db.query('SELECT * FROM emp JOIN emp ON emp.dept_id = emp.id'),
+    /self-join needs distinct aliases: emp/);
   assert.throws(() => db.query('SELECT * FROM emp e JOIN dept e ON e.dept_id = e.id'),
     /duplicate table alias: e/);
   // LEFT JOIN + GROUP BY became a feature in slice 15 (NULL-fill composes)

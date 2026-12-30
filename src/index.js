@@ -373,7 +373,12 @@ function parseStatement(sql) {
       if (/\s+AND\s+/i.test(onText)) throw new Error('only one equality ON predicate is supported: ON <left column> = <right column>');
       const onm = /^([\w.]+)\s*=\s*([\w.]+)$/.exec(onText);
       if (!onm) throw new Error('only equality joins are supported: ON <left column> = <right column>');
-      if (leftTable === table2) throw new Error(`self-join is not supported: ${leftTable}`);
+      // a self-join is allowed when both sides have a distinct alias; without
+      // one the two sides would share a qualifier and no column could be told apart
+      if (leftTable === table2) {
+        if (!leftAlias || !rightAlias) throw new Error(`self-join needs distinct aliases: ${leftTable}`);
+        if (leftAlias === rightAlias) throw new Error(`duplicate table alias: ${leftAlias}`);
+      }
       const leftName = leftAlias || leftTable;
       const rightName = rightAlias || table2;
       if (leftName === rightName) throw new Error(`duplicate table alias: ${leftName}`);
@@ -842,7 +847,14 @@ class Snapshot {
     // not be projected; a NULL-filled right side sorts as NULL.
     let sorted = joined;
     if (st.order) {
+      // an output alias (or name) of a projection is the row key; otherwise
+      // the ordering column must be a column of one of the joined tables
       const orders = st.order.map((o) => {
+        const p = projections.find((x) => x.out === o.col);
+        if (p) {
+          const r = ref(p.name);
+          return { side: r.side, idx: r.idx, dir: o.dir };
+        }
         const r = ref(o.col);
         return { side: r.side, idx: r.idx, dir: o.dir };
       });

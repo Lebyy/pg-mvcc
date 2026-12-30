@@ -24,7 +24,7 @@ jobs:
         run: npm test
       - name: Demo (version chain + crash recovery)
         run: npm run demo
-      - name: Demo: bad SQL forms are rejected (expects exit 1)
+      - name: 'Demo: bad SQL forms are rejected (expects exit 1)'
         run: |
           set +e
           npm run demo:bad

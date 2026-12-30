@@ -146,11 +146,11 @@ test('slice 15: bad grouped-join forms keep named errors', () => {
   const db = Database.open(fresh('forms'));
   seed(db);
   const base = 'SELECT d.name AS team, COUNT(*) AS n FROM emp e JOIN dept d ON e.dept_id = d.id';
-  // GROUP BY accepts plain columns only, never expressions or ordinals
+  // GROUP BY expressions/ordinals became a feature in slice 16; arithmetic is still out
   assert.throws(() => db.query('SELECT d.name AS team, COUNT(*) AS n FROM emp e JOIN dept d ON e.dept_id = d.id GROUP BY e.salary + 1'),
     /GROUP BY expression is not supported/);
-  assert.throws(() => db.query('SELECT e.dept_id AS dept FROM emp e JOIN dept d ON e.dept_id = d.id GROUP BY 1'),
-    /GROUP BY ordinal is not supported: 1/);
+  assert.deepEqual(db.query('SELECT e.dept_id AS dept, COUNT(*) AS n FROM emp e JOIN dept d ON e.dept_id = d.id GROUP BY 1 ORDER BY dept'),
+    [{ dept: 1, n: 2 }, { dept: 2, n: 1 }]);
   // a bare projected column must be a group column
   assert.throws(() => db.query('SELECT e.name, COUNT(*) AS n FROM emp e JOIN dept d ON e.dept_id = d.id GROUP BY d.name'),
     /column e\.name must appear in GROUP BY or be inside an aggregate/);

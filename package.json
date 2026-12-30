@@ -5,11 +5,12 @@
   "type": "module",
   "main": "src/index.js",
   "exports": { ".": "./src/index.js" },
-  "files": ["src", "demo.mjs", "README.md", "LICENSE"],
+  "files": ["src", "demo.mjs", "demo-bad.mjs", "README.md", "LICENSE"],
   "engines": { "node": ">=20" },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "demo": "node demo.mjs"
+    "demo": "node demo.mjs",
+    "demo:bad": "node demo-bad.mjs"
   },
   "keywords": ["postgres", "mvcc", "wal", "database", "storage-engine", "crash-recovery", "snapshot-isolation", "zero-dependency"],
   "license": "MIT",

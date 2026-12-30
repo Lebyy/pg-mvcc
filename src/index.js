@@ -92,7 +92,8 @@ function compareKey(a, b) {
 }
 
 // Sort order for ORDER BY: NULLs sort last for ASC and, because DESC simply
-// negates the comparison, first for DESC. Two NULLs are equal.
+// negates the comparison, first for DESC. An explicit NULLS FIRST/LAST
+// overrides that default. Two NULLs are equal.
 function compareOrder(a, b) {
   const an = a === null || a === undefined;
   const bn = b === null || b === undefined;
@@ -100,6 +101,24 @@ function compareOrder(a, b) {
   if (an) return 1;
   if (bn) return -1;
   return compare(a, b);
+}
+
+// Ordering for one ORDER BY item with an optional explicit null placement.
+// `nulls` is 'FIRST' | 'LAST' | null; when null the compareOrder default
+// applies (NULL last for ASC, first for DESC via negation). An explicit
+// placement is applied before the direction is considered, so DESC NULLS LAST
+// really does put NULLs last.
+function compareItem(a, b, dir, nulls) {
+  const an = a === null || a === undefined;
+  const bn = b === null || b === undefined;
+  if (nulls) {
+    if (an && bn) return 0;
+    if (an) return nulls === 'FIRST' ? -1 : 1;
+    if (bn) return nulls === 'FIRST' ? 1 : -1;
+    return compare(a, b) * (dir === 'DESC' ? -1 : 1);
+  }
+  const c = compareOrder(a, b);
+  return c === 0 ? 0 : c * (dir === 'DESC' ? -1 : 1);
 }
 
 // Split the tail of a SELECT (after the table name) into WHERE / ORDER BY /
@@ -419,10 +438,14 @@ function parseStatement(sql) {
       } else if (c.kind === 'order') {
         st.order = splitTopLevel(c.text, ',').map((item) => {
           if (/^\d+$/.test(item)) throw new Error(`ORDER BY ordinal is not supported: ${item}`);
-          if (/\bNULLS\s+(FIRST|LAST)\b/i.test(item)) throw new Error(`ORDER BY NULLS FIRST/LAST is not supported: ${item}`);
-          const om = /^([\w.]+)(?:\s+(ASC|DESC))?$/i.exec(item);
+          // NULLS FIRST/LAST is parsed per item; an unknown NULLS direction
+          // is still rejected by name
+          if (/\bNULLS\b/i.test(item) && !/\bNULLS\s+(FIRST|LAST)\b/i.test(item)) {
+            throw new Error(`ORDER BY NULLS FIRST/LAST is not supported: ${item}`);
+          }
+          const om = /^([\w.]+)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?$/i.exec(item);
           if (!om) throw new Error(`unsupported ORDER BY: ${item}`);
-          return { col: om[1], dir: (om[2] || 'ASC').toUpperCase() };
+          return { col: om[1], dir: (om[2] || 'ASC').toUpperCase(), nulls: om[3] ? om[3].toUpperCase() : null };
         });
       } else if (c.kind === 'limit') {
         if (!/^\d+$/.test(c.text)) throw new Error(`bad LIMIT: ${c.text}`);
@@ -727,8 +750,8 @@ class Snapshot {
       out = [...rows].sort((a, b) => {
         for (const o of st.order) {
           const ci = tbl.columns.findIndex((c) => c.name === o.col);
-          const c = compareOrder(a.values[ci], b.values[ci]);
-          if (c !== 0) return c * (o.dir === 'DESC' ? -1 : 1);
+          const c = compareItem(a.values[ci], b.values[ci], o.dir, o.nulls);
+          if (c !== 0) return c;
         }
         // ties break on the primary key ascending
         return pk >= 0 ? compare(a.values[pk], b.values[pk]) : 0;
@@ -853,10 +876,10 @@ class Snapshot {
         const p = projections.find((x) => x.out === o.col);
         if (p) {
           const r = ref(p.name);
-          return { side: r.side, idx: r.idx, dir: o.dir };
+          return { side: r.side, idx: r.idx, dir: o.dir, nulls: o.nulls };
         }
         const r = ref(o.col);
-        return { side: r.side, idx: r.idx, dir: o.dir };
+        return { side: r.side, idx: r.idx, dir: o.dir, nulls: o.nulls };
       });
       const val = (j, o) => {
         const t = j[o.side.qual];
@@ -864,8 +887,8 @@ class Snapshot {
       };
       sorted = [...joined].sort((x, y) => {
         for (const o of orders) {
-          const c = compareOrder(val(x, o), val(y, o));
-          if (c !== 0) return c * (o.dir === 'DESC' ? -1 : 1);
+          const c = compareItem(val(x, o), val(y, o), o.dir, o.nulls);
+          if (c !== 0) return c;
         }
         return 0;
       });
@@ -989,17 +1012,17 @@ class Snapshot {
         // an output name or alias is the row key; otherwise a qualified
         // group column is accepted and mapped to the projection it produced
         if (projected.length ? o.col in projected[0] : (st.projections || []).some((p) => p.out === o.col)) {
-          return { key: o.col, dir: o.dir };
+          return { key: o.col, dir: o.dir, nulls: o.nulls };
         }
         const p = (st.projections || []).find((x) => (x.kind === 'col' && x.name === o.col) || (x.kind === 'expr' && x.text === o.col));
-        if (p) return { key: p.out, dir: o.dir };
+        if (p) return { key: p.out, dir: o.dir, nulls: o.nulls };
         if (projected.length) throw new Error(`no such column: ${o.col}`);
-        return { key: o.col, dir: o.dir };
+        return { key: o.col, dir: o.dir, nulls: o.nulls };
       });
       out = [...projected].sort((a, b) => {
         for (const k of keys) {
-          const c = compareOrder(a[k.key], b[k.key]);
-          if (c !== 0) return c * (k.dir === 'DESC' ? -1 : 1);
+          const c = compareItem(a[k.key], b[k.key], k.dir, k.nulls);
+          if (c !== 0) return c;
         }
         return 0;
       });
@@ -1128,8 +1151,8 @@ class Snapshot {
       }
       out = [...projected].sort((a, b) => {
         for (const o of st.order) {
-          const c = compareOrder(a[o.col], b[o.col]);
-          if (c !== 0) return c * (o.dir === 'DESC' ? -1 : 1);
+          const c = compareItem(a[o.col], b[o.col], o.dir, o.nulls);
+          if (c !== 0) return c;
         }
         return 0;
       });

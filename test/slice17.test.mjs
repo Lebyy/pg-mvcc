@@ -160,7 +160,8 @@ test('slice 17: self-join still rejects the join forms that stay out', () => {
   assert.throws(() => db.query('SELECT a.name FROM emp a LEFT JOIN emp b USING (manager_id)'),
     /USING is not supported/);
   assert.throws(() => db.query(`${base} ORDER BY 1`), /ORDER BY ordinal is not supported: 1/);
-  assert.throws(() => db.query(`${base} ORDER BY a.name DESC NULLS LAST`), /ORDER BY NULLS FIRST\/LAST is not supported/);
+  // NULLS FIRST/LAST became a feature in slice 18; an unknown NULLS direction is still named
+  assert.throws(() => db.query(`${base} ORDER BY a.name DESC NULLS MIDDLE`), /ORDER BY NULLS FIRST\/LAST is not supported/);
   assert.throws(() => db.query('SELECT DISTINCT a.name FROM emp a JOIN emp b ON a.manager_id = b.id'),
     /DISTINCT is not supported/);
   assert.throws(() => db.query('SELECT COUNT(DISTINCT a.name) AS n FROM emp a JOIN emp b ON a.manager_id = b.id'),

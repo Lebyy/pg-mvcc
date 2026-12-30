@@ -137,7 +137,8 @@ test('slice 15: ORDER BY output names and aliases, LIMIT after the sort, ordinal
   assert.deepEqual(db.query(`${base} ORDER BY n DESC LIMIT 1`), [{ team: 'eng', n: 2 }]);
   assert.deepEqual(db.query(`${base} ORDER BY team LIMIT 0`), []);
   assert.throws(() => db.query(`${base} ORDER BY 1`), /ORDER BY ordinal is not supported: 1/);
-  assert.throws(() => db.query(`${base} ORDER BY n DESC NULLS LAST`), /ORDER BY NULLS FIRST\/LAST is not supported/);
+  // NULLS FIRST/LAST became a feature in slice 18; an unknown NULLS direction is still named
+  assert.throws(() => db.query(`${base} ORDER BY n DESC NULLS MIDDLE`), /ORDER BY NULLS FIRST\/LAST is not supported/);
   assert.throws(() => db.query(`${base} ORDER BY nope`), /no such column: nope/);
   db.close();
 });

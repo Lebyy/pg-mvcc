@@ -273,7 +273,8 @@ test('slice 16: what stays out keeps its named rejection', () => {
   // ORDER BY ordinals and NULLS stay out
   assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM people GROUP BY 1 ORDER BY 1'),
     /ORDER BY ordinal is not supported: 1/);
-  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM people GROUP BY 1 ORDER BY n DESC NULLS LAST'),
+  // NULLS FIRST/LAST became a feature in slice 18; an unknown NULLS direction is still named
+  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM people GROUP BY 1 ORDER BY n DESC NULLS MIDDLE'),
     /ORDER BY NULLS FIRST\/LAST is not supported/);
   // DISTINCT, COUNT(DISTINCT ...) and window functions stay out
   assert.throws(() => db.query('SELECT DISTINCT dept FROM people'), /DISTINCT is not supported/);

@@ -127,6 +127,8 @@ function splitSelectClauses(rest) {
       const tail = rest.slice(i);
       let mm;
       if ((mm = /^WHERE\b/i.exec(tail))) { push(); kind = 'where'; i += mm[0].length; buf = ''; continue; }
+      if ((mm = /^GROUP\s+BY\b/i.exec(tail))) { push(); kind = 'group'; i += mm[0].length; buf = ''; continue; }
+      if ((mm = /^HAVING\b/i.exec(tail))) { push(); kind = 'having'; i += mm[0].length; buf = ''; continue; }
       if ((mm = /^ORDER\s+BY\b/i.exec(tail))) { push(); kind = 'order'; i += mm[0].length; buf = ''; continue; }
       if ((mm = /^LIMIT\b/i.exec(tail))) { push(); kind = 'limit'; i += mm[0].length; buf = ''; continue; }
     }
@@ -135,6 +137,98 @@ function splitSelectClauses(rest) {
   }
   push();
   return parts;
+}
+
+// Split on a separator at the top level only: commas inside function
+// parentheses or single-quoted literals do not split.
+function splitTopLevel(str, sep) {
+  const out = [];
+  let buf = '';
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < str.length) {
+        if (str[j] === "'" && str[j + 1] === "'") { j += 2; continue; }
+        if (str[j] === "'") break;
+        j++;
+      }
+      buf += str.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    if (ch === sep && depth === 0) { out.push(buf); buf = ''; continue; }
+    buf += ch;
+  }
+  out.push(buf);
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+
+const AGG_FNS = ['COUNT', 'SUM', 'MIN', 'MAX', 'AVG'];
+
+// Parse one projected item: a bare column (optionally AS alias) or an
+// aggregate call (optionally AS alias). The output key is the alias, or the
+// column name, or the lower-cased function name.
+function parseProjection(item) {
+  let m;
+  if ((m = /^(\w+)(?:\s+AS\s+(\w+))?$/i.exec(item))) {
+    return { kind: 'col', name: m[1], out: m[2] || m[1] };
+  }
+  if ((m = /^(COUNT|SUM|MIN|MAX|AVG)\s*\(\s*(\*|\w+)\s*\)(?:\s+AS\s+(\w+))?$/i.exec(item))) {
+    const fn = m[1].toUpperCase();
+    const col = m[2] === '*' ? null : m[2];
+    if (col === null && fn !== 'COUNT') throw new Error(`unsupported SQL: ${fn}(*)`);
+    return { kind: 'agg', fn, col, out: m[3] || fn.toLowerCase() };
+  }
+  throw new Error(`unsupported SQL: ${item}`);
+}
+
+// Parse one HAVING predicate: an aggregate compared with a literal.
+function parseHaving(str) {
+  const out = [];
+  for (const part of splitTopLevel(str, ' ').length ? splitAndTopLevel(str) : []) {
+    const m = /^(COUNT|SUM|MIN|MAX|AVG)\s*\(\s*(\*|\w+)\s*\)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/i.exec(part);
+    if (!m) throw new Error(`HAVING needs an aggregate comparison: ${part}`);
+    const fn = m[1].toUpperCase();
+    const col = m[2] === '*' ? null : m[2];
+    if (col === null && fn !== 'COUNT') throw new Error(`unsupported SQL: ${fn}(*)`);
+    out.push({ fn, col, op: OPS[m[3]], value: parseLiteral(m[4]) });
+  }
+  if (!out.length) throw new Error('HAVING needs an aggregate comparison');
+  return out;
+}
+
+// Split on AND at the top level, ignoring AND inside literals.
+function splitAndTopLevel(str) {
+  const out = [];
+  let buf = '';
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < str.length) {
+        if (str[j] === "'" && str[j + 1] === "'") { j += 2; continue; }
+        if (str[j] === "'") break;
+        j++;
+      }
+      buf += str.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    if (depth === 0 && /\s/.test(str[i - 1] || ' ')) {
+      const mm = /^AND\b/i.exec(str.slice(i));
+      if (mm) { out.push(buf.trim()); buf = ''; i += mm[0].length - 1; continue; }
+    }
+    buf += ch;
+  }
+  out.push(buf.trim());
+  return out.filter(Boolean);
 }
 
 function matchPredicate(v, p) {
@@ -190,28 +284,37 @@ function parseStatement(sql) {
     const proj = m[1].trim();
     const table = m[2];
     const clauses = splitSelectClauses(m[3] || '');
-    let agg = null;
+    let projections = null; // null means SELECT *
     if (proj !== '*') {
-      const am = /^(COUNT|SUM|MIN|MAX)\s*\(\s*(\*|\w+)\s*\)$/i.exec(proj);
-      if (!am) throw new Error(`unsupported SQL: ${sql}`);
-      agg = { fn: am[1].toUpperCase(), col: am[2] === '*' ? null : am[2] };
-      if (agg.fn !== 'COUNT' && agg.col === null) throw new Error(`unsupported SQL: ${sql}`);
+      projections = splitTopLevel(proj, ',').map(parseProjection);
+      if (!projections.length) throw new Error(`unsupported SQL: ${sql}`);
     }
-    const st = { kind: 'select', table, where: null, order: null, limit: null, agg };
+    const st = { kind: 'select', table, where: null, groupBy: null, having: null, order: null, limit: null, projections };
     for (const c of clauses) {
       if (c.kind === 'where') {
         if (!c.text) throw new Error(`unsupported SQL: ${sql}`);
         st.where = parseWhere(c.text);
+      } else if (c.kind === 'group') {
+        st.groupBy = splitTopLevel(c.text, ',').map((x) => {
+          if (!/^\w+$/.test(x)) throw new Error(`unsupported GROUP BY: ${x}`);
+          return x;
+        });
+        if (!st.groupBy.length) throw new Error('GROUP BY needs a column');
+      } else if (c.kind === 'having') {
+        st.having = parseHaving(c.text);
       } else if (c.kind === 'order') {
-        const om = /^(\w+)(?:\s+(ASC|DESC))?$/i.exec(c.text);
-        if (!om) throw new Error(`unsupported ORDER BY: ${c.text}`);
-        st.order = { col: om[1], dir: (om[2] || 'ASC').toUpperCase() };
+        st.order = splitTopLevel(c.text, ',').map((item) => {
+          const om = /^(\w+)(?:\s+(ASC|DESC))?$/i.exec(item);
+          if (!om) throw new Error(`unsupported ORDER BY: ${item}`);
+          return { col: om[1], dir: (om[2] || 'ASC').toUpperCase() };
+        });
       } else if (c.kind === 'limit') {
         if (!/^\d+$/.test(c.text)) throw new Error(`bad LIMIT: ${c.text}`);
         st.limit = Number(c.text);
       }
     }
-    if (agg && st.order) throw new Error('ORDER BY with an aggregate is not supported');
+    const grouped = st.groupBy || (projections && projections.some((p) => p.kind === 'agg'));
+    if (st.having && !grouped) throw new Error('HAVING needs GROUP BY or an aggregate');
     return st;
   }
   throw new Error(`unsupported SQL: ${sql}`);
@@ -472,52 +575,133 @@ class Snapshot {
     const st = parseStatement(sql);
     if (st.kind !== 'select') throw new Error('snapshot.query takes SELECT');
     const tbl = this.db.tables.get(st.table);
-    let rows = this._rows(st.table, st.where);
+    const rows = this._rows(st.table, st.where);
+    const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg'));
+    if (grouped) return this._groupedQuery(tbl, rows, st);
+    // plain SELECT: sort every surviving row, then limit. The index (if any)
+    // only narrowed which rows were read; the ordering is an in-memory sort.
+    let out = rows;
     if (st.order) {
-      const ci = tbl.columns.findIndex((c) => c.name === st.order.col);
-      if (ci < 0) throw new Error(`no such column: ${st.order.col}`);
+      for (const o of st.order) {
+        if (tbl.columns.findIndex((c) => c.name === o.col) < 0) throw new Error(`no such column: ${o.col}`);
+      }
       const pk = tbl.columns.findIndex((c) => c.pk);
-      const dir = st.order.dir === 'DESC' ? -1 : 1;
-      // full in-memory sort of the surviving rows; the index (if any) only
-      // narrowed which rows were read, the ordering itself is not an index
-      // merge. Ties break on the primary key ascending.
-      rows = [...rows].sort((a, b) => {
-        const c = compareOrder(a.values[ci], b.values[ci]);
-        if (c !== 0) return c * dir;
+      out = [...rows].sort((a, b) => {
+        for (const o of st.order) {
+          const ci = tbl.columns.findIndex((c) => c.name === o.col);
+          const c = compareOrder(a.values[ci], b.values[ci]);
+          if (c !== 0) return c * (o.dir === 'DESC' ? -1 : 1);
+        }
+        // ties break on the primary key ascending
         return pk >= 0 ? compare(a.values[pk], b.values[pk]) : 0;
       });
     }
-    if (st.limit !== null) rows = rows.slice(0, st.limit);
-    if (st.agg) return [this._aggregate(tbl, rows, st.agg)];
-    return rows.map((t) => {
+    if (st.limit !== null) out = out.slice(0, st.limit);
+    return out.map((t) => {
       const row = {};
       tbl.columns.forEach((c, i) => { row[c.name] = t.values[i]; });
       return row;
     });
   }
-  // One aggregate over the visible rows: COUNT(*) counts rows, COUNT(col) /
-  // SUM / MIN / MAX ignore NULLs; SUM requires numbers; an empty set gives
-  // COUNT 0 and NULL for the others.
-  _aggregate(tbl, rows, agg) {
-    const name = agg.fn.toLowerCase() === 'count' ? 'count' : agg.fn.toLowerCase();
-    if (agg.col === null) return { [name]: rows.length };
-    const ci = tbl.columns.findIndex((c) => c.name === agg.col);
-    if (ci < 0) throw new Error(`no such column: ${agg.col}`);
-    const vals = rows.map((t) => t.values[ci]).filter((v) => v !== null && v !== undefined);
-    if (agg.fn === 'COUNT') return { count: vals.length };
-    if (agg.fn === 'SUM') {
-      for (const v of vals) {
-        if (typeof v !== 'number') throw new Error(`SUM requires numeric values: ${agg.col}`);
-      }
-      return { sum: vals.length ? vals.reduce((a, b) => a + b, 0) : null };
+
+  // GROUP BY (or an aggregate without GROUP BY) over the visible rows.
+  // Groups are ordered by their key ascending with NULLs last, then HAVING
+  // filters, then the projected rows are sorted and limited. A group key is
+  // compared with the same comparator as ORDER BY.
+  _groupedQuery(tbl, rows, st) {
+    if (!st.groupBy && st.projections && st.projections.some((p) => p.kind === 'col')) {
+      throw new Error('a column must appear in GROUP BY or be inside an aggregate');
     }
-    if (!vals.length) return { [name]: null };
+    const gcols = st.groupBy || [];
+    for (const g of gcols) {
+      if (tbl.columns.findIndex((c) => c.name === g) < 0) throw new Error(`no such column: ${g}`);
+    }
+    if (st.projections) {
+      for (const p of st.projections) {
+        if (p.kind === 'agg') {
+          if (p.col !== null && tbl.columns.findIndex((c) => c.name === p.col) < 0) throw new Error(`no such column: ${p.col}`);
+        } else if (!gcols.includes(p.name)) {
+          throw new Error(`column ${p.name} must appear in GROUP BY or be inside an aggregate`);
+        }
+      }
+    } else if (gcols.length) {
+      throw new Error('SELECT * with GROUP BY is not supported');
+    }
+    const groups = new Map();
+    for (const t of rows) {
+      const key = gcols.map((g) => t.values[tbl.columns.findIndex((c) => c.name === g)]);
+      const mk = JSON.stringify(key);
+      if (!groups.has(mk)) groups.set(mk, { key, rows: [] });
+      groups.get(mk).rows.push(t);
+    }
+    // no GROUP BY means exactly one group, even when zero rows matched, so
+    // COUNT(*) is 0 and the other aggregates are NULL
+    if (!gcols.length && !groups.size) groups.set('[]', { key: [], rows: [] });
+    let list = [...groups.values()].sort((a, b) => {
+      for (let i = 0; i < gcols.length; i++) {
+        const c = compareOrder(a.key[i], b.key[i]);
+        if (c !== 0) return c;
+      }
+      return 0;
+    });
+    if (st.having) {
+      for (const h of st.having) {
+        if (h.col !== null && tbl.columns.findIndex((c) => c.name === h.col) < 0) throw new Error(`no such column: ${h.col}`);
+      }
+      list = list.filter((grp) => st.having.every((h) => matchPredicate(this._aggValue(tbl, grp.rows, h.fn, h.col), h)));
+    }
+    const projected = list.map((grp) => {
+      const row = {};
+      for (const p of st.projections) {
+        row[p.out] = p.kind === 'col'
+          ? grp.key[gcols.indexOf(p.name)]
+          : this._aggValue(tbl, grp.rows, p.fn, p.col);
+      }
+      return row;
+    });
+    let out = projected;
+    if (st.order) {
+      for (const o of st.order) {
+        if (!(o.col in (projected[0] || {})) && st.projections.every((p) => p.out !== o.col)) {
+          throw new Error(`no such column: ${o.col}`);
+        }
+      }
+      out = [...projected].sort((a, b) => {
+        for (const o of st.order) {
+          const c = compareOrder(a[o.col], b[o.col]);
+          if (c !== 0) return c * (o.dir === 'DESC' ? -1 : 1);
+        }
+        return 0;
+      });
+    }
+    if (st.limit !== null) out = out.slice(0, st.limit);
+    return out;
+  }
+
+  // One aggregate over a set of rows: COUNT(*) counts rows, COUNT(col) /
+  // SUM / MIN / MAX / AVG ignore NULLs; SUM and AVG require numbers; AVG is
+  // always a float; an empty set gives COUNT 0 and NULL for the others.
+  _aggValue(tbl, rows, fn, col) {
+    if (col === null) return rows.length;
+    const ci = tbl.columns.findIndex((c) => c.name === col);
+    if (ci < 0) throw new Error(`no such column: ${col}`);
+    const vals = rows.map((t) => t.values[ci]).filter((v) => v !== null && v !== undefined);
+    if (fn === 'COUNT') return vals.length;
+    if (fn === 'SUM' || fn === 'AVG') {
+      for (const v of vals) {
+        if (typeof v !== 'number') throw new Error(`${fn} requires numeric values: ${col}`);
+      }
+      if (!vals.length) return null;
+      const sum = vals.reduce((a, b) => a + b, 0);
+      return fn === 'SUM' ? sum : sum / vals.length;
+    }
+    if (!vals.length) return null;
     let best = vals[0];
     for (const v of vals) {
       const c = compare(v, best);
-      if (agg.fn === 'MIN' ? c < 0 : c > 0) best = v;
+      if (fn === 'MIN' ? c < 0 : c > 0) best = v;
     }
-    return { [name]: best };
+    return best;
   }
   close() {
     this._closed = true;

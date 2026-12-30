@@ -178,10 +178,12 @@ function parseProjection(item) {
     const ref = m[1] ? `${m[1]}.${m[2]}` : m[2];
     return { kind: 'col', name: ref, table: m[1] || null, col: m[2], out: m[3] || ref };
   }
-  if ((m = /^(COUNT|SUM|MIN|MAX|AVG)\s*\(\s*(\*|\w+)\s*\)(?:\s+AS\s+(\w+))?$/i.exec(item))) {
+  if ((m = /^(COUNT|SUM|MIN|MAX|AVG)\s*\(\s*(\*|[\w.]+)\s*\)(?:\s+AS\s+(\w+))?$/i.exec(item))) {
     const fn = m[1].toUpperCase();
     const col = m[2] === '*' ? null : m[2];
     if (col === null && fn !== 'COUNT') throw new Error(`unsupported SQL: ${fn}(*)`);
+    // the output key is the alias, else the lower-cased function name (for a
+    // qualified column the bare function name is still the default key)
     return { kind: 'agg', fn, col, out: m[3] || fn.toLowerCase() };
   }
   throw new Error(`unsupported SQL: ${item}`);
@@ -191,14 +193,25 @@ function parseProjection(item) {
 function parseHaving(str) {
   const out = [];
   for (const part of splitTopLevel(str, ' ').length ? splitAndTopLevel(str) : []) {
-    const m = /^(COUNT|SUM|MIN|MAX|AVG)\s*\(\s*(\*|\w+)\s*\)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/i.exec(part);
-    if (!m) throw new Error(`HAVING needs an aggregate comparison: ${part}`);
-    const fn = m[1].toUpperCase();
-    const col = m[2] === '*' ? null : m[2];
-    if (col === null && fn !== 'COUNT') throw new Error(`unsupported SQL: ${fn}(*)`);
-    out.push({ fn, col, op: OPS[m[3]], value: parseLiteral(m[4]) });
+    const m = /^(COUNT|SUM|MIN|MAX|AVG)\s*\(\s*(\*|[\w.]+)\s*\)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/i.exec(part);
+    if (m) {
+      const fn = m[1].toUpperCase();
+      const col = m[2] === '*' ? null : m[2];
+      if (col === null && fn !== 'COUNT') throw new Error(`unsupported SQL: ${fn}(*)`);
+      out.push({ fn, col, op: OPS[m[3]], value: parseLiteral(m[4]) });
+      continue;
+    }
+    // `HAVING n > 1` — an aggregate alias from the select list, resolved
+    // against the projections in the executor (a plain column alias is not
+    // an aggregate, so it is rejected there)
+    const am = /^(\w+)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/.exec(part);
+    if (am) {
+      out.push({ alias: am[1], op: OPS[am[2]], value: parseLiteral(am[3]) });
+      continue;
+    }
+    throw new Error(`HAVING needs an aggregate comparison, or an aggregate alias from the select list: ${part}`);
   }
-  if (!out.length) throw new Error('HAVING needs an aggregate comparison');
+  if (!out.length) throw new Error('HAVING needs an aggregate comparison, or an aggregate alias from the select list');
   return out;
 }
 
@@ -313,6 +326,7 @@ function parseStatement(sql) {
       const jparts = splitSelectClauses(j2[3]);
       const onText = (jparts.find((c) => c.kind === 'head') || {}).text || '';
       if (/\bJOIN\b/i.test(onText)) throw new Error('only a two-table JOIN is supported');
+      if (/\s+AND\s+/i.test(onText)) throw new Error('only one equality ON predicate is supported: ON <left column> = <right column>');
       const onm = /^([\w.]+)\s*=\s*([\w.]+)$/.exec(onText);
       if (!onm) throw new Error('only equality joins are supported: ON <left column> = <right column>');
       if (leftTable === table2) throw new Error(`self-join is not supported: ${leftTable}`);
@@ -338,7 +352,8 @@ function parseStatement(sql) {
         st.where = parseWhere(c.text);
       } else if (c.kind === 'group') {
         st.groupBy = splitTopLevel(c.text, ',').map((x) => {
-          if (!/^[\w.]+$/.test(x)) throw new Error(`unsupported GROUP BY: ${x}`);
+          if (/^\d+$/.test(x)) throw new Error(`GROUP BY ordinal is not supported: ${x}`);
+          if (!/^[\w.]+$/.test(x)) throw new Error(`GROUP BY expression is not supported: ${x}`);
           return x;
         });
         if (!st.groupBy.length) throw new Error('GROUP BY needs a column');
@@ -346,6 +361,8 @@ function parseStatement(sql) {
         st.having = parseHaving(c.text);
       } else if (c.kind === 'order') {
         st.order = splitTopLevel(c.text, ',').map((item) => {
+          if (/^\d+$/.test(item)) throw new Error(`ORDER BY ordinal is not supported: ${item}`);
+          if (/\bNULLS\s+(FIRST|LAST)\b/i.test(item)) throw new Error(`ORDER BY NULLS FIRST/LAST is not supported: ${item}`);
           const om = /^([\w.]+)(?:\s+(ASC|DESC))?$/i.exec(item);
           if (!om) throw new Error(`unsupported ORDER BY: ${item}`);
           return { col: om[1], dir: (om[2] || 'ASC').toUpperCase() };
@@ -357,7 +374,6 @@ function parseStatement(sql) {
     }
     const grouped = st.groupBy || (projections && projections.some((p) => p.kind === 'agg'));
     if (st.having && !grouped) throw new Error('HAVING needs GROUP BY or an aggregate');
-    if (join && (grouped || st.having)) throw new Error('JOIN with GROUP BY or aggregates is not supported');
     return st;
   }
   throw new Error(`unsupported SQL: ${sql}`);
@@ -746,6 +762,11 @@ class Snapshot {
         if (!keep) joined.splice(i, 1);
       }
     }
+    // GROUP BY / aggregates over the joined rows: same rules as the
+    // single-table grouped path, with names resolved through the join's ref()
+    if (st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg'))) {
+      return this._groupedJoinQuery(sides, joined, st, ref);
+    }
     // SELECT * lists the left table's columns, then the right's, all qualified
     let projections = st.projections;
     if (!projections) {
@@ -794,6 +815,137 @@ class Snapshot {
     return out;
   }
 
+  // GROUP BY (or an aggregate without GROUP BY) over the joined rows. The
+  // grouping is a hash map keyed by the group columns; the rows are the
+  // fully materialised joined rows (no streaming, no spill). A NULL-filled
+  // right side is simply a NULL value for that column, so COUNT(right.col)
+  // skips it while COUNT(*) counts the row. Aggregates ignore NULLs and an
+  // empty set gives COUNT 0 and NULL for the rest, exactly as in the
+  // single-table grouped path.
+  _groupedJoinQuery(sides, joined, st, ref) {
+    const gcols = st.groupBy || [];
+    if (!st.projections && gcols.length) throw new Error('SELECT * with GROUP BY is not supported');
+    if (!gcols.length && st.projections && st.projections.some((p) => p.kind === 'col')) {
+      throw new Error('a column must appear in GROUP BY or be inside an aggregate');
+    }
+    const gres = gcols.map((g) => {
+      const r = ref(g);
+      return { text: g, side: r.side, idx: r.idx };
+    });
+    const same = (a, b) => a.side.qual === b.side.qual && a.idx === b.idx;
+    const inGroup = (r) => gres.some((g) => same(g, r));
+    // validate projections
+    for (const p of st.projections || []) {
+      if (p.kind === 'col') {
+        const r = ref(p.name);
+        if (!inGroup(r)) throw new Error(`column ${p.name} must appear in GROUP BY or be inside an aggregate`);
+      } else if (p.col !== null) {
+        ref(p.col);
+      }
+    }
+    for (const g of gres) { /* ref already validated the column */ }
+    // hash the groups
+    const val = (j, side, idx) => {
+      const t = j[side.qual];
+      return t ? t.values[idx] : null;
+    };
+    const groups = new Map();
+    for (const j of joined) {
+      const key = gres.map((g) => val(j, g.side, g.idx));
+      const mk = JSON.stringify(key);
+      if (!groups.has(mk)) groups.set(mk, { key, rows: [] });
+      groups.get(mk).rows.push(j);
+    }
+    if (!gres.length && !groups.size) groups.set('[]', { key: [], rows: [] });
+    let list = [...groups.values()].sort((a, b) => {
+      for (let i = 0; i < gres.length; i++) {
+        const c = compareOrder(a.key[i], b.key[i]);
+        if (c !== 0) return c;
+      }
+      return 0;
+    });
+    // HAVING: an aggregate over the group, or an aggregate alias from the
+    // select list; a plain column alias is not an aggregate
+    if (st.having) {
+      for (const h of st.having) {
+        if (h.fn) {
+          if (h.col !== null) ref(h.col);
+        } else {
+          const p = (st.projections || []).find((x) => x.out === h.alias);
+          if (!p || p.kind !== 'agg') {
+            throw new Error(`HAVING needs an aggregate comparison, or an aggregate alias from the select list: ${h.alias}`);
+          }
+          h.fn = p.fn;
+          h.col = p.col;
+        }
+      }
+      list = list.filter((grp) => st.having.every((h) => matchPredicate(this._aggJoined(grp.rows, h.fn, h.col, ref), h)));
+    }
+    const projected = list.map((grp) => {
+      const row = {};
+      for (const p of st.projections) {
+        if (p.kind === 'col') {
+          const r = ref(p.name);
+          const gi = gres.findIndex((g) => same(g, r));
+          row[p.out] = grp.key[gi];
+        } else {
+          row[p.out] = this._aggJoined(grp.rows, p.fn, p.col, ref);
+        }
+      }
+      return row;
+    });
+    let out = projected;
+    if (st.order) {
+      const keys = st.order.map((o) => {
+        // an output name or alias is the row key; otherwise a qualified
+        // group column is accepted and mapped to the projection it produced
+        if (projected.length ? o.col in projected[0] : (st.projections || []).some((p) => p.out === o.col)) {
+          return { key: o.col, dir: o.dir };
+        }
+        const p = (st.projections || []).find((x) => x.kind === 'col' && x.name === o.col);
+        if (p) return { key: p.out, dir: o.dir };
+        if (projected.length) throw new Error(`no such column: ${o.col}`);
+        return { key: o.col, dir: o.dir };
+      });
+      out = [...projected].sort((a, b) => {
+        for (const k of keys) {
+          const c = compareOrder(a[k.key], b[k.key]);
+          if (c !== 0) return c * (k.dir === 'DESC' ? -1 : 1);
+        }
+        return 0;
+      });
+    }
+    if (st.limit !== null) out = out.slice(0, st.limit);
+    return out;
+  }
+
+  // One aggregate over joined rows: COUNT(*) counts the joined rows,
+  // COUNT(col) / SUM / MIN / MAX / AVG ignore NULLs (including a NULL-filled
+  // right side of a LEFT JOIN); SUM and AVG require numbers; AVG is a float.
+  _aggJoined(rows, fn, col, ref) {
+    if (col === null) return rows.length;
+    const r = ref(col);
+    const vals = rows
+      .map((j) => (j[r.side.qual] ? j[r.side.qual].values[r.idx] : null))
+      .filter((v) => v !== null && v !== undefined);
+    if (fn === 'COUNT') return vals.length;
+    if (fn === 'SUM' || fn === 'AVG') {
+      for (const v of vals) {
+        if (typeof v !== 'number') throw new Error(`${fn} requires numeric values: ${col}`);
+      }
+      if (!vals.length) return null;
+      const sum = vals.reduce((a, b) => a + b, 0);
+      return fn === 'SUM' ? sum : sum / vals.length;
+    }
+    if (!vals.length) return null;
+    let best = vals[0];
+    for (const v of vals) {
+      const c = compare(v, best);
+      if (fn === 'MIN' ? c < 0 : c > 0) best = v;
+    }
+    return best;
+  }
+
   // GROUP BY (or an aggregate without GROUP BY) over the visible rows.
   // Groups are ordered by their key ascending with NULLs last, then HAVING
   // filters, then the projected rows are sorted and limited. A group key is
@@ -836,7 +988,15 @@ class Snapshot {
     });
     if (st.having) {
       for (const h of st.having) {
-        if (h.col !== null && tbl.columns.findIndex((c) => c.name === h.col) < 0) throw new Error(`no such column: ${h.col}`);
+        if (h.fn) {
+          if (h.col !== null && tbl.columns.findIndex((c) => c.name === h.col) < 0) throw new Error(`no such column: ${h.col}`);
+        } else {
+          // an aggregate alias from the select list, else a bare column error
+          const p = (st.projections || []).find((x) => x.out === h.alias);
+          if (!p || p.kind !== 'agg') throw new Error(`HAVING needs an aggregate comparison: ${h.alias}`);
+          h.fn = p.fn;
+          h.col = p.col;
+        }
       }
       list = list.filter((grp) => st.having.every((h) => matchPredicate(this._aggValue(tbl, grp.rows, h.fn, h.col), h)));
     }
@@ -1466,7 +1626,8 @@ export class Database {
       if (lt) for (const w of where) if (!lt.columns.some((c) => c.name === w.col)) throw new Error(`no such column: ${w.col}`);
     }
     const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, where && where.length ? where : null);
-    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null, join: st.join ? 'nested-loop' : null, joinKind: st.join ? st.join.kind : null };
+    const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg'));
+    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null, join: st.join ? 'nested-loop' : null, joinKind: st.join ? st.join.kind : null, group: grouped ? 'hash' : null };
   }
 
   // The xid below which no live snapshot can see: the smallest open snapshot

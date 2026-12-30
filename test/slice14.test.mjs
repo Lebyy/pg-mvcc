@@ -186,10 +186,10 @@ test('slice 14: bad alias and join forms keep named errors', () => {
     /self-join is not supported: emp/);
   assert.throws(() => db.query('SELECT * FROM emp e JOIN dept e ON e.dept_id = e.id'),
     /duplicate table alias: e/);
-  assert.throws(() => db.query('SELECT d.name, COUNT(*) FROM emp e LEFT JOIN dept d ON e.dept_id = d.id GROUP BY d.name'),
-    /JOIN with GROUP BY or aggregates is not supported/);
-  assert.throws(() => db.query('SELECT COUNT(*) FROM emp e LEFT JOIN dept d ON e.dept_id = d.id'),
-    /JOIN with GROUP BY or aggregates is not supported/);
+  // LEFT JOIN + GROUP BY became a feature in slice 15 (NULL-fill composes)
+  assert.deepEqual(db.query('SELECT d.name AS team, COUNT(*) AS n, COUNT(e.id) AS people FROM dept d LEFT JOIN emp e ON e.dept_id = d.id GROUP BY d.name ORDER BY team'),
+    [{ team: 'empty', n: 1, people: 0 }, { team: 'eng', n: 2, people: 2 }, { team: 'ops', n: 1, people: 1 }]);
+  assert.deepEqual(db.query('SELECT COUNT(*) AS n FROM emp e LEFT JOIN dept d ON e.dept_id = d.id'), [{ n: 5 }]);
   db.close();
 });
 

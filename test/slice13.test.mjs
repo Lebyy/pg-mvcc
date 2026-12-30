@@ -136,10 +136,10 @@ test('slice 13: rejected join forms have named errors, and a join respects snaps
     /join must connect emp and dept/);
   assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id JOIN dept ON dept.id = emp.id'),
     /only a two-table JOIN is supported/);
-  assert.throws(() => db.query('SELECT dept.name, COUNT(*) FROM emp JOIN dept ON emp.dept_id = dept.id GROUP BY dept.name'),
-    /JOIN with GROUP BY or aggregates is not supported/);
-  assert.throws(() => db.query('SELECT COUNT(*) FROM emp JOIN dept ON emp.dept_id = dept.id'),
-    /JOIN with GROUP BY or aggregates is not supported/);
+  // JOIN + GROUP BY became a feature in slice 15; a grouped join now returns groups
+  assert.deepEqual(db.query('SELECT dept.name AS team, COUNT(*) AS n FROM emp JOIN dept ON emp.dept_id = dept.id GROUP BY dept.name ORDER BY team'),
+    [{ team: 'eng', n: 2 }, { team: 'ops', n: 1 }]);
+  assert.deepEqual(db.query('SELECT COUNT(*) AS n FROM emp JOIN dept ON emp.dept_id = dept.id'), [{ n: 3 }]);
   // explain reports the left table's access path and the nested-loop join
   const e = db.explain('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id WHERE emp.id = 1');
   assert.equal(e.plan, 'index');

@@ -276,8 +276,9 @@ test('slice 16: what stays out keeps its named rejection', () => {
   // NULLS FIRST/LAST became a feature in slice 18; an unknown NULLS direction is still named
   assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM people GROUP BY 1 ORDER BY n DESC NULLS MIDDLE'),
     /ORDER BY NULLS FIRST\/LAST is not supported/);
-  // DISTINCT, COUNT(DISTINCT ...) and window functions stay out
-  assert.throws(() => db.query('SELECT DISTINCT dept FROM people'), /DISTINCT is not supported/);
+  // DISTINCT became a feature in slice 19; COUNT(DISTINCT ...) and window
+  // functions stay out, and DISTINCT ON without ORDER BY is named
+  assert.throws(() => db.query('SELECT DISTINCT ON (dept) dept FROM people'), /DISTINCT ON needs ORDER BY/);
   assert.throws(() => db.query('SELECT COUNT(DISTINCT dept) AS n FROM people'), /COUNT\(DISTINCT \.\.\.\) is not supported/);
   assert.throws(() => db.query('SELECT dept, COUNT(*) OVER () AS n FROM people'), /window functions are not supported/);
   // SELECT * with GROUP BY, and GROUP BY expressions other than LOWER/UPPER

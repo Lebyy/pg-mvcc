@@ -91,6 +91,31 @@ function compareKey(a, b) {
   return a.length - b.length;
 }
 
+// The output key that carries a DISTINCT ON column: the projection's output
+// name when the column was projected, otherwise the column name itself.
+function distinctKeyOf(row, col, st) {
+  const p = (st.projections || []).find((x) => x.kind === 'col' && x.name === col);
+  return row[p ? p.out : col];
+}
+
+// Collapse rows to distinct ones. DISTINCT ON (cols) keeps the first row per
+// key in the order the rows are already in (the sorted ORDER BY order);
+// plain DISTINCT keeps the first row per distinct projected tuple.
+function applyDistinct(rows, st) {
+  if (!st.distinct) return rows;
+  const seen = new Set();
+  const out = [];
+  for (const r of rows) {
+    const key = st.distinct.on
+      ? JSON.stringify(st.distinct.on.map((c) => distinctKeyOf(r, c, st)))
+      : JSON.stringify(Object.keys(r).sort().map((k) => r[k]));
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+  }
+  return out;
+}
+
 // Sort order for ORDER BY: NULLs sort last for ASC and, because DESC simply
 // negates the comparison, first for DESC. An explicit NULLS FIRST/LAST
 // overrides that default. Two NULLs are equal.
@@ -357,7 +382,20 @@ function parseStatement(sql) {
   if ((m = /^SELECT\s+([\s\S]+?)\s+FROM\s+([\s\S]+)$/i.exec(sql))) {
     const proj = m[1].trim();
     const table = m[2].trim();
-    if (/^DISTINCT\b/i.test(proj)) throw new Error('DISTINCT is not supported');
+    // DISTINCT and DISTINCT ON are parsed off the front of the projection;
+    // COUNT(DISTINCT ...) is still rejected below
+    let distinct = null;
+    let projText = proj;
+    let dm;
+    if ((dm = /^DISTINCT\s+ON\s*\(([^)]*)\)\s*/i.exec(projText))) {
+      const cols = splitTopLevel(dm[1], ',').map((x) => x.trim()).filter(Boolean);
+      if (!cols.length) throw new Error('DISTINCT ON needs a column');
+      distinct = { on: cols };
+      projText = projText.slice(dm[0].length);
+    } else if (/^DISTINCT\b/i.test(projText)) {
+      distinct = { on: null };
+      projText = projText.replace(/^DISTINCT\s+/i, '');
+    }
     if (/\bOVER\s*\(/i.test(proj)) throw new Error('window functions are not supported');
     if (/COUNT\s*\(\s*DISTINCT\b/i.test(proj)) throw new Error('COUNT(DISTINCT ...) is not supported');
     let rest = '';
@@ -409,11 +447,11 @@ function parseStatement(sql) {
     }
     const clauses = splitSelectClauses(rest);
     let projections = null; // null means SELECT *
-    if (proj !== '*') {
-      projections = splitTopLevel(proj, ',').map(parseProjection);
+    if (projText !== '*') {
+      projections = splitTopLevel(projText, ',').map(parseProjection);
       if (!projections.length) throw new Error(`unsupported SQL: ${sql}`);
     }
-    const st = { kind: 'select', table: leftTable, alias: leftAlias, join, where: null, groupBy: null, having: null, order: null, limit: null, projections };
+    const st = { kind: 'select', table: leftTable, alias: leftAlias, join, where: null, groupBy: null, having: null, order: null, limit: null, projections, distinct };
     for (const c of clauses) {
       if (c.kind === 'where') {
         if (!c.text) throw new Error(`unsupported SQL: ${sql}`);
@@ -454,6 +492,16 @@ function parseStatement(sql) {
     }
     const grouped = st.groupBy || (projections && projections.some((p) => p.kind === 'agg'));
     if (st.having && !grouped) throw new Error('HAVING needs GROUP BY or an aggregate');
+    // DISTINCT ON keeps the first row per key in ORDER BY order, so the key
+    // must be the leading sort columns and an ORDER BY must exist
+    if (st.distinct && st.distinct.on) {
+      if (!st.order) throw new Error('DISTINCT ON needs ORDER BY');
+      for (let i = 0; i < st.distinct.on.length; i++) {
+        if (!st.order[i] || st.order[i].col !== st.distinct.on[i]) {
+          throw new Error(`DISTINCT ON columns must be the leading ORDER BY columns: ${st.distinct.on[i]}`);
+        }
+      }
+    }
     return st;
   }
   throw new Error(`unsupported SQL: ${sql}`);
@@ -757,12 +805,23 @@ class Snapshot {
         return pk >= 0 ? compare(a.values[pk], b.values[pk]) : 0;
       });
     }
-    if (st.limit !== null) out = out.slice(0, st.limit);
-    return out.map((t) => {
+    // DISTINCT projects the selected columns (so the distinct tuple is the
+    // selected tuple); a plain SELECT keeps its all-columns row shape.
+    let rowsOut = out.map((t) => {
       const row = {};
-      tbl.columns.forEach((c, i) => { row[c.name] = t.values[i]; });
+      if (st.distinct && st.projections) {
+        for (const p of st.projections) {
+          const ci = tbl.columns.findIndex((c) => c.name === p.name);
+          row[p.out] = ci >= 0 ? t.values[ci] : null;
+        }
+      } else {
+        tbl.columns.forEach((c, i) => { row[c.name] = t.values[i]; });
+      }
       return row;
     });
+    if (st.distinct) rowsOut = applyDistinct(rowsOut, st);
+    if (st.limit !== null) rowsOut = rowsOut.slice(0, st.limit);
+    return rowsOut;
   }
 
   // INNER JOIN of two tables on one equality. Each side is read with its own
@@ -903,6 +962,7 @@ class Snapshot {
       }
       return row;
     });
+    if (st.distinct) out = applyDistinct(out, st);
     if (st.limit !== null) out = out.slice(0, st.limit);
     return out;
   }
@@ -1027,6 +1087,7 @@ class Snapshot {
         return 0;
       });
     }
+    if (st.distinct) out = applyDistinct(out, st);
     if (st.limit !== null) out = out.slice(0, st.limit);
     return out;
   }
@@ -1157,6 +1218,7 @@ class Snapshot {
         return 0;
       });
     }
+    if (st.distinct) out = applyDistinct(out, st);
     if (st.limit !== null) out = out.slice(0, st.limit);
     return out;
   }

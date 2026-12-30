@@ -26,7 +26,7 @@ const bad = [
   // join and SQL forms still out of scope
   ['SELECT COUNT(*) AS n FROM dept d RIGHT JOIN people p ON p.dept_id = d.id', /only INNER or LEFT JOIN are supported: RIGHT JOIN/],
   ['SELECT COUNT(*) AS n FROM dept d LEFT JOIN people p USING (dept_id)', /USING is not supported/],
-  ['SELECT DISTINCT dept FROM people', /DISTINCT is not supported/],
+  ['SELECT COUNT(DISTINCT dept) AS n FROM people', /COUNT\(DISTINCT \.\.\.\) is not supported/],
   ['SELECT dept, COUNT(*) OVER () AS n FROM people', /window functions are not supported/],
   ['SELECT dept, COUNT(*) AS n FROM people GROUP BY 1 ORDER BY 1', /ORDER BY ordinal is not supported: 1/],
 ];

@@ -162,8 +162,9 @@ test('slice 17: self-join still rejects the join forms that stay out', () => {
   assert.throws(() => db.query(`${base} ORDER BY 1`), /ORDER BY ordinal is not supported: 1/);
   // NULLS FIRST/LAST became a feature in slice 18; an unknown NULLS direction is still named
   assert.throws(() => db.query(`${base} ORDER BY a.name DESC NULLS MIDDLE`), /ORDER BY NULLS FIRST\/LAST is not supported/);
-  assert.throws(() => db.query('SELECT DISTINCT a.name FROM emp a JOIN emp b ON a.manager_id = b.id'),
-    /DISTINCT is not supported/);
+  // DISTINCT became a feature in slice 19; DISTINCT ON without ORDER BY is named
+  assert.throws(() => db.query('SELECT DISTINCT ON (a.name) a.name FROM emp a JOIN emp b ON a.manager_id = b.id'),
+    /DISTINCT ON needs ORDER BY/);
   assert.throws(() => db.query('SELECT COUNT(DISTINCT a.name) AS n FROM emp a JOIN emp b ON a.manager_id = b.id'),
     /COUNT\(DISTINCT \.\.\.\) is not supported/);
   assert.throws(() => db.query('SELECT a.name, COUNT(*) OVER () AS n FROM emp a JOIN emp b ON a.manager_id = b.id'),

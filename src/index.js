@@ -79,6 +79,18 @@ function compare(a, b) {
   return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
 }
 
+// Lexicographic comparison of composite keys: element-wise, with a shorter
+// prefix ordering before a longer key that starts with it.
+function compareKey(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return compare(a, b);
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const c = compare(a[i], b[i]);
+    if (c !== 0) return c;
+  }
+  return a.length - b.length;
+}
+
 function matchPredicate(v, p) {
   const c = compare(v, p.value);
   switch (p.op) {
@@ -120,8 +132,10 @@ function parseStatement(sql) {
   if ((m = /^DELETE\s+FROM\s+(\w+)\s+WHERE\s+(\w+)\s*=\s*(.+)$/i.exec(sql))) {
     return { kind: 'delete', table: m[1], where: { col: m[2], op: 'eq', value: parseLiteral(m[3]) } };
   }
-  if ((m = /^CREATE\s+INDEX\s+ON\s+(\w+)\s*\(\s*(\w+)\s*\)$/i.exec(sql))) {
-    return { kind: 'index', table: m[1], column: m[2] };
+  if ((m = /^CREATE\s+INDEX\s+ON\s+(\w+)\s*\(([^)]+)\)$/i.exec(sql))) {
+    const columns = m[2].split(',').map((c) => c.trim()).filter(Boolean);
+    if (!columns.length || columns.some((c) => !/^\w+$/.test(c))) throw new Error(`bad index column list: ${m[2]}`);
+    return { kind: 'index', table: m[1], columns };
   }
   if ((m = /^SELECT\s+\*\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+))?$/i.exec(sql))) {
     return { kind: 'select', table: m[1], where: m[2] ? parseWhere(m[2]) : null };
@@ -136,23 +150,31 @@ function parseStatement(sql) {
 class KeyIndex {
   constructor(tbl, keyCol) {
     this.tbl = tbl;
-    this.keyCol = keyCol;
+    // a single column is kept as a scalar key (slice 4-9 image shape); two
+    // or more columns use an array key compared element-wise.
+    this.keyCols = Array.isArray(keyCol) ? keyCol : [keyCol];
+    this.keyCol = this.keyCols[0];
+    this.composite = this.keyCols.length > 1;
     this.pk = tbl.columns.findIndex((c) => c.pk);
     this.version = -1;
     this.keys = [];
-    this.byKey = new Map();
+    this.byKey = new Map(); // Map key: scalar for a single column, JSON for composite
   }
+
+  _mapKey(k) { return this.composite ? JSON.stringify(k) : k; }
 
   _sync() {
     if (this.version === this.tbl.version) return;
     this.byKey = new Map();
+    this.keys = [];
     for (const t of this.tbl.tuples) {
       if (t.table !== this.tbl.name) continue;
-      const k = t.values[this.keyCol];
-      if (!this.byKey.has(k)) this.byKey.set(k, []);
-      this.byKey.get(k).push(t);
+      const k = this.composite ? this.keyCols.map((c) => t.values[c]) : t.values[this.keyCol];
+      const mk = this._mapKey(k);
+      if (!this.byKey.has(mk)) { this.byKey.set(mk, []); this.keys.push(k); }
+      this.byKey.get(mk).push(t);
     }
-    this.keys = [...this.byKey.keys()].sort(compare);
+    this.keys.sort(compareKey);
     this.version = this.tbl.version;
   }
 
@@ -176,7 +198,7 @@ class KeyIndex {
     this._sync();
     return this.keys.map((k) => ({
       key: k,
-      versions: this.byKey.get(k).map((t) => ({ xmin: t.xmin, xmax: t.xmax, values: t.values })),
+      versions: this.byKey.get(this._mapKey(k)).map((t) => ({ xmin: t.xmin, xmax: t.xmax, values: t.values })),
     }));
   }
 
@@ -187,23 +209,66 @@ class KeyIndex {
     this.keys = [];
     for (const e of entries) {
       const tuples = e.versions.map((v) => ({ table: this.tbl.name, xmin: v.xmin, xmax: v.xmax, values: v.values }));
-      this.byKey.set(e.key, tuples);
+      this.byKey.set(this._mapKey(e.key), tuples);
       this.keys.push(e.key);
     }
-    this.keys.sort(compare);
+    this.keys.sort(compareKey);
     this.version = this.tbl.version;
   }
 
-  // Keys inside the predicate bounds, with their version chains.
+  // Keys inside the predicate bounds, with their version chains. For a
+  // composite key the predicates must constrain the leading column(s): a
+  // full prefix (equality on every column, or equality on the leading ones
+  // plus a range on the next) bounds the key range; a trailing column alone
+  // does not. Values are compared lexicographically in column order.
   range(where) {
     this._sync();
-    const keyName = this.tbl.columns[this.keyCol].name;
-    const { low, high } = this._bound(where, keyName, null, null);
+    if (!this.composite) {
+      const keyName = this.tbl.columns[this.keyCol].name;
+      const { low, high } = this._bound(where, keyName, null, null);
+      const out = [];
+      for (const k of this.keys) {
+        if (low !== null && compare(k, low) < 0) continue;
+        if (high !== null && compare(k, high) > 0) continue;
+        out.push({ key: k, tuples: this.byKey.get(k) });
+      }
+      return out;
+    }
+    const names = this.keyCols.map((c) => this.tbl.columns[c].name);
+    const eq = new Array(names.length).fill(null);
+    let rangeAt = -1;
+    let low = null;
+    let high = null;
+    for (let i = 0; i < names.length; i++) {
+      const preds = where.filter((p) => p.col === names[i]);
+      if (!preds.length) break;
+      const eqPreds = preds.filter((p) => p.op === 'eq');
+      if (eqPreds.length) {
+        const v = eqPreds[0].value;
+        if (preds.some((p) => p.op === 'eq' && compare(p.value, v) !== 0)) return []; // contradictory
+        eq[i] = v;
+        continue;
+      }
+      const b = this._bound(preds, names[i], null, null);
+      if (b.low === null && b.high === null) break; // only != predicates
+      rangeAt = i;
+      low = b.low;
+      high = b.high;
+      break;
+    }
+    if (eq[0] === null && rangeAt !== 0) return []; // no bound on the leading column
     const out = [];
     for (const k of this.keys) {
-      if (low !== null && compare(k, low) < 0) continue;
-      if (high !== null && compare(k, high) > 0) continue;
-      out.push({ key: k, tuples: this.byKey.get(k) });
+      let ok = true;
+      for (let i = 0; i < eq.length; i++) {
+        if (eq[i] !== null && compare(k[i], eq[i]) !== 0) { ok = false; break; }
+      }
+      if (!ok) continue;
+      if (rangeAt >= 0) {
+        if (low !== null && compare(k[rangeAt], low) < 0) continue;
+        if (high !== null && compare(k[rangeAt], high) > 0) continue;
+      }
+      out.push({ key: k, tuples: this.byKey.get(this._mapKey(k)) });
     }
     return out;
   }
@@ -235,11 +300,24 @@ class Snapshot {
     // one secondary index at most: a bounded predicate on its column
     // narrows the scan to that key range instead of walking the heap.
     if (where) {
-      for (const p of where) {
-        if (p.op === 'ne') continue;
-        if ((tbl.secondary || []).includes(p.col)) {
-          return { plan: 'secondary-index', column: p.col, key: p.col, pk };
+      for (const cols of tbl.secondary || []) {
+        const names = cols.split(',');
+        const first = names[0];
+        // the leading column must be bounded (=, <, <=, >, >=), not just !=
+        const lead = where.find((p) => p.col === first && p.op !== 'ne');
+        if (!lead) continue;
+        // every leading column before the first non-equality predicate must
+        // be an equality predicate (a full prefix lookup)
+        let ok = true;
+        for (let i = 1; i < names.length; i++) {
+          const p = where.find((x) => x.col === names[i] && x.op !== 'ne');
+          if (!p) break;
+          if (p.op !== 'eq') break;
+          const prevEq = where.find((x) => x.col === names[i - 1] && x.op === 'eq');
+          if (!prevEq) { ok = false; break; }
         }
+        if (!ok) continue;
+        return { plan: 'secondary-index', column: first, key: cols, pk };
       }
     }
     return { plan: 'seq', column: where ? where[0].col : null, pk };
@@ -351,16 +429,20 @@ class Transaction {
     }
     if (!tbl) throw new Error(`no such table: ${st.table}`);
     if (st.kind === 'index') {
-      const c = tbl.columns.find((x) => x.name === st.column);
-      if (!c) throw new Error(`no such column: ${st.column}`);
-      if (c.pk) throw new Error(`column ${st.column} is already the primary key index`);
+      for (const col of st.columns) {
+        const c = tbl.columns.find((x) => x.name === col);
+        if (!c) throw new Error(`no such column: ${col}`);
+        if (c.pk) throw new Error(`column ${col} is already the primary key index`);
+      }
+      if (new Set(st.columns).size !== st.columns.length) throw new Error('duplicate column in index');
       tbl.secondary = tbl.secondary || [];
-      if (tbl.secondary.length && !tbl.secondary.includes(st.column)) {
+      const key = st.columns.join(',');
+      if (tbl.secondary.length && !tbl.secondary.includes(key)) {
         throw new Error('only one secondary index is supported');
       }
-      if (!tbl.secondary.includes(st.column)) tbl.secondary.push(st.column);
+      if (!tbl.secondary.includes(key)) tbl.secondary.push(key);
       tbl.version += 1;
-      this.ops.push({ kind: 'index', table: st.table, column: st.column });
+      this.ops.push({ kind: 'index', table: st.table, columns: st.columns });
       return;
     }
     const pk = tbl.columns.findIndex((c) => c.pk);
@@ -613,7 +695,8 @@ export class Database {
       const t = this.tables.get(op.table);
       if (t) {
         t.secondary = t.secondary || [];
-        if (!t.secondary.includes(op.column)) t.secondary.push(op.column);
+        const key = (op.columns || [op.column]).join(',');
+        if (!t.secondary.includes(key)) t.secondary.push(key);
       }
       return;
     }
@@ -743,13 +826,18 @@ export class Database {
     if (!tbl) throw new Error(`no such table: ${table}`);
     const pk = tbl.columns.findIndex((c) => c.pk);
     if (pk < 0) throw new Error(`no primary key on ${table}`);
-    const keyCol = col ? tbl.columns.findIndex((c) => c.name === col) : pk;
-    if (keyCol < 0) throw new Error(`no such column: ${col}`);
+    const names = col ? String(col).split(',').map((c) => c.trim()) : null;
+    const keyCols = names ? names.map((n) => {
+      const i = tbl.columns.findIndex((c) => c.name === n);
+      if (i < 0) throw new Error(`no such column: ${n}`);
+      return i;
+    }) : [pk];
+    const keyCol = keyCols[0];
     const slot = `${table}\u0000${col || ''}`;
     let idx = this.indexes.get(slot);
-    if (!idx || idx.keyCol !== keyCol) {
-      idx = new KeyIndex(tbl, keyCol);
-      const loaded = this._loadIndex(table, idx, tbl.columns[keyCol].name);
+    if (!idx || idx.keyCols.join(',') !== keyCols.join(',')) {
+      idx = new KeyIndex(tbl, keyCols.length > 1 ? keyCols : keyCol);
+      const loaded = this._loadIndex(table, idx, names ? names : tbl.columns[keyCol].name);
       this.indexSources.set(slot, loaded ? 'disk' : 'rebuilt');
       this.indexes.set(slot, idx);
     }
@@ -768,7 +856,7 @@ export class Database {
     const idx = this._index(table, col);
     idx._sync();
     let versions = 0;
-    for (const k of idx.keys) versions += idx.byKey.get(k).length;
+    for (const k of idx.keys) versions += idx.byKey.get(idx._mapKey(k)).length;
     const w = this.indexWrites.get(`${table}\u0000${col || ''}`) || {};
     return {
       source: this.indexSources.get(`${table}\u0000${col || ''}`), keys: idx.keys.length, versions,
@@ -804,9 +892,9 @@ export class Database {
     const data = Buffer.alloc(chunks.length * PAGE_SIZE, 0);
     chunks.forEach((c, i) => Buffer.from(c, 'utf8').copy(data, i * PAGE_SIZE));
     const digest = createHash('sha256').update(data).digest('hex');
-    const versions = idx.keys.reduce((n, k) => n + idx.byKey.get(k).length, 0);
+    const versions = idx.keys.reduce((n, k) => n + idx.byKey.get(idx._mapKey(k)).length, 0);
     const header = JSON.stringify({
-      format: INDEX_FORMAT, table, pk, ...(col ? { key: col } : {}), appliedLsn: this.appliedLsn,
+      format: INDEX_FORMAT, table, pk, ...(col ? { key: idx.composite ? idx.keyCols.map((c) => tbl.columns[c].name) : col } : {}), appliedLsn: this.appliedLsn,
       keys: idx.keys.length, versions, pages: chunks.length, digest,
     });
     const hb = Buffer.alloc(PAGE_SIZE, 0);
@@ -853,7 +941,8 @@ export class Database {
     if (header.format !== INDEX_FORMAT || header.table !== table || header.pk !== idx.pk) return false;
     const headerKey = header.key !== undefined ? header.key
       : this.tables.get(table).columns[header.pk]?.name;
-    if (headerKey !== keyName) return false;
+    const norm = (k) => (Array.isArray(k) ? k.join(',') : k);
+    if (norm(headerKey) !== norm(keyName)) return false;
     if (header.appliedLsn !== this.appliedLsn) return false;
     const data = buf.subarray(PAGE_SIZE);
     if (header.pages * PAGE_SIZE !== data.length) return false;

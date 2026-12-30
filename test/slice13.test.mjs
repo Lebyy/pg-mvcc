@@ -123,12 +123,13 @@ test('slice 13: ORDER BY over joined rows keeps NULLs last for ASC and first for
 test('slice 13: rejected join forms have named errors, and a join respects snapshot visibility', () => {
   const db = Database.open(fresh('forms'));
   seed(db);
-  assert.throws(() => db.query('SELECT * FROM emp LEFT JOIN dept ON emp.dept_id = dept.id'),
-    /only INNER JOIN is supported/);
+  // LEFT JOIN became a feature in slice 14; the other kinds are still rejected
+  assert.throws(() => db.query('SELECT * FROM emp FULL JOIN dept ON emp.dept_id = dept.id'),
+    /only INNER or LEFT JOIN are supported/);
   assert.throws(() => db.query('SELECT * FROM emp RIGHT JOIN dept ON emp.dept_id = dept.id'),
-    /only INNER JOIN is supported/);
+    /only INNER or LEFT JOIN are supported/);
   assert.throws(() => db.query('SELECT * FROM emp CROSS JOIN dept'),
-    /only INNER JOIN is supported/);
+    /only INNER or LEFT JOIN are supported/);
   assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.salary > dept.id'),
     /only equality joins are supported/);
   assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.id = emp.id'),

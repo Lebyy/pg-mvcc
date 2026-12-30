@@ -281,25 +281,45 @@ function parseStatement(sql) {
     if (!columns.length || columns.some((c) => !/^\w+$/.test(c))) throw new Error(`bad index column list: ${m[2]}`);
     return { kind: 'index', table: m[1], columns };
   }
-  if ((m = /^SELECT\s+([\s\S]+?)\s+FROM\s+(\w+)([\s\S]*)$/i.exec(sql))) {
+  if ((m = /^SELECT\s+([\s\S]+?)\s+FROM\s+([\s\S]+)$/i.exec(sql))) {
     const proj = m[1].trim();
-    const table = m[2];
-    let rest = m[3] || '';
+    const table = m[2].trim();
+    let rest = '';
     let join = null;
-    const jm = /^\s*(?:(INNER|LEFT|RIGHT|FULL|CROSS)\s+)?JOIN\b/i.exec(rest);
+    // `FROM t [AS] alias` — the alias is the name every qualifier must use.
+    // `JOIN` is a reserved word here, so it ends the alias position.
+    const fm = /^(\w+)(?:\s+(?:AS\s+)?(\w+))?([\s\S]*)$/i.exec(table);
+    if (!fm) throw new Error(`unsupported SQL: ${sql}`);
+    const leftTable = fm[1];
+    const RESERVED = /^(JOIN|LEFT|INNER|RIGHT|FULL|CROSS|ON|WHERE|GROUP|HAVING|ORDER|LIMIT|USING)$/i;
+    // a clause keyword after the table is not an alias: give it back to the tail
+    const leftAlias = fm[2] && !RESERVED.test(fm[2]) ? fm[2] : null;
+    rest = (fm[2] && RESERVED.test(fm[2]) ? fm[2] + (fm[3] || '') : (fm[3] || '')).trim();
+    // a `JOIN` inside the table position (not just after it) is a second join
+    if (/\bJOIN\b/i.test(leftTable)) throw new Error('only a two-table JOIN is supported');
+    const jm = /^((?:(INNER|LEFT|RIGHT|FULL|CROSS)\s+)?(?:OUTER\s+)?JOIN\b[\s\S]*)$/i.exec(rest);
     if (jm) {
-      const kind = (jm[1] || 'INNER').toUpperCase();
-      if (kind !== 'INNER') throw new Error(`only INNER JOIN is supported: ${kind} JOIN`);
-      const after = rest.slice(jm[0].length);
-      const j2 = /^\s*(\w+)\s+ON\s+([\s\S]+)$/i.exec(after);
-      if (!j2) throw new Error('JOIN needs ON <left column> = <right column>');
+      const after = jm[1];
+      const kind = (jm[2] || 'INNER').toUpperCase();
+      if (kind !== 'INNER' && kind !== 'LEFT') throw new Error(`only INNER or LEFT JOIN are supported: ${kind} JOIN`);
+      const j2 = /^\s*(?:(?:INNER|LEFT)\s+)?(?:OUTER\s+)?JOIN\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?\s+ON\s+([\s\S]+)$/i.exec(after);
+      if (!j2) {
+        if (/\bUSING\b/i.test(after)) throw new Error('USING is not supported');
+        throw new Error('JOIN needs ON <left column> = <right column>');
+      }
+      if (/\bUSING\b/i.test(after) && !/\bON\b/i.test(after)) throw new Error('USING is not supported');
       const table2 = j2[1];
-      const jparts = splitSelectClauses(j2[2]);
+      const rightAlias = j2[2] || null;
+      const jparts = splitSelectClauses(j2[3]);
       const onText = (jparts.find((c) => c.kind === 'head') || {}).text || '';
       if (/\bJOIN\b/i.test(onText)) throw new Error('only a two-table JOIN is supported');
       const onm = /^([\w.]+)\s*=\s*([\w.]+)$/.exec(onText);
       if (!onm) throw new Error('only equality joins are supported: ON <left column> = <right column>');
-      join = { table: table2, on: [onm[1], onm[2]] };
+      if (leftTable === table2) throw new Error(`self-join is not supported: ${leftTable}`);
+      const leftName = leftAlias || leftTable;
+      const rightName = rightAlias || table2;
+      if (leftName === rightName) throw new Error(`duplicate table alias: ${leftName}`);
+      join = { table: table2, alias: rightAlias, kind: kind === 'LEFT' ? 'left' : 'inner', on: [onm[1], onm[2]] };
       rest = jparts.filter((c) => c.kind !== 'head').map((c) => ` ${c.text}`).join(' ');
       // rebuild the clause text as "WHERE ...", "ORDER BY ...", etc.
       const kw = { where: 'WHERE', group: 'GROUP BY', having: 'HAVING', order: 'ORDER BY', limit: 'LIMIT' };
@@ -311,7 +331,7 @@ function parseStatement(sql) {
       projections = splitTopLevel(proj, ',').map(parseProjection);
       if (!projections.length) throw new Error(`unsupported SQL: ${sql}`);
     }
-    const st = { kind: 'select', table, join, where: null, groupBy: null, having: null, order: null, limit: null, projections };
+    const st = { kind: 'select', table: leftTable, alias: leftAlias, join, where: null, groupBy: null, having: null, order: null, limit: null, projections };
     for (const c of clauses) {
       if (c.kind === 'where') {
         if (!c.text) throw new Error(`unsupported SQL: ${sql}`);
@@ -600,10 +620,11 @@ class Snapshot {
     const tbl = this.db.tables.get(st.table);
     if (st.join) return this._joinedQuery(tbl, st);
     // a qualified name in a single-table query is allowed when it names that table
+    const qualName = st.alias || st.table;
     const unqual = (ref) => {
       if (!ref.includes('.')) return ref;
       const [q, c] = ref.split('.');
-      if (q !== st.table) throw new Error(`unknown table qualifier: ${q}`);
+      if (q !== qualName) throw new Error(`unknown table qualifier: ${q}`);
       return c;
     };
     if (st.projections) {
@@ -651,9 +672,11 @@ class Snapshot {
   _joinedQuery(tbl, st) {
     const rtbl = this.db.tables.get(st.join.table);
     if (!rtbl) throw new Error(`no such table: ${st.join.table}`);
+    // the qualifier is the alias when one was given; the table name is then
+    // not a qualifier at all. `raw` is the table name, `qual` the alias.
     const sides = [
-      { qual: st.table, tbl, alias: st.table },
-      { qual: st.join.table, tbl: rtbl, alias: st.join.table },
+      { qual: st.alias || st.table, tbl, alias: st.alias || st.table },
+      { qual: st.join.alias || st.join.table, tbl: rtbl, alias: st.join.alias || st.join.table },
     ];
     const ref = (raw) => {
       if (raw.includes('.')) {
@@ -676,26 +699,51 @@ class Snapshot {
     const rightWhere = [];
     for (const w of st.where || []) {
       const r = ref(w.col);
-      (r.side.qual === st.table ? leftWhere : rightWhere).push({ col: r.side.tbl.columns[r.idx].name, op: w.op, value: w.value });
+      (r.side === sides[0] ? leftWhere : rightWhere).push({ col: r.side.tbl.columns[r.idx].name, op: w.op, value: w.value });
     }
     // the ON equality must connect the two tables (one column from each)
     const a = ref(st.join.on[0]);
     const b = ref(st.join.on[1]);
-    if (a.side.qual === b.side.qual) throw new Error(`join must connect ${st.table} and ${st.join.table}`);
-    const leftKey = a.side.qual === st.table ? a : b;
-    const rightKey = a.side.qual === st.table ? b : a;
+    if (a.side.qual === b.side.qual) throw new Error(`join must connect ${sides[0].qual} and ${sides[1].qual}`);
+    const leftKey = a.side === sides[0] ? a : b;
+    const rightKey = a.side === sides[0] ? b : a;
     const leftRows = this._rows(st.table, leftWhere.length ? leftWhere : null);
-    const rightRows = this._rows(st.join.table, rightWhere.length ? rightWhere : null);
+    // For an INNER JOIN a right-side WHERE may filter the right scan (same
+    // result, fewer rows). For a LEFT JOIN it must run after the join, or a
+    // NULL-filled row would survive a predicate its right side never met.
+    const rightScanWhere = st.join.kind === 'left' ? null : (rightWhere.length ? rightWhere : null);
+    let rightRows = this._rows(st.join.table, rightScanWhere);
     // nested loop: for each left row scan the right rows and compare the keys
+    const leftQual = sides[0].qual;
+    const rightQual = sides[1].qual;
     const joined = [];
     for (const lt of leftRows) {
       const lv = lt.values[leftKey.idx];
+      let matched = false;
       for (const rt of rightRows) {
         const rv = rt.values[rightKey.idx];
         // an equality with NULL is unknown, so a NULL key never matches
         if (lv === null || rv === null || lv === undefined || rv === undefined) continue;
         if (compare(lv, rv) !== 0) continue;
-        joined.push({ [st.table]: lt, [st.join.table]: rt });
+        matched = true;
+        joined.push({ [leftQual]: lt, [rightQual]: rt });
+      }
+      // LEFT JOIN: an unmatched left row is kept once, with every right
+      // column NULL. NULL-fill covers the right side only; the left values
+      // are the real row values.
+      if (!matched && st.join.kind === 'left') {
+        joined.push({ [leftQual]: lt, [rightQual]: null });
+      }
+    }
+    // a right-side WHERE on a LEFT JOIN is a predicate over the joined row
+    if (st.join.kind === 'left' && rightWhere.length) {
+      for (let i = joined.length - 1; i >= 0; i--) {
+        const rt = joined[i][rightQual];
+        const keep = rightWhere.every((w) => {
+          const ci = rtbl.columns.findIndex((c) => c.name === w.col);
+          return matchPredicate(rt ? rt.values[ci] : null, w);
+        });
+        if (!keep) joined.splice(i, 1);
       }
     }
     // SELECT * lists the left table's columns, then the right's, all qualified
@@ -712,24 +760,36 @@ class Snapshot {
       const r = ref(p.name);
       return { out: p.out, side: r.side, idx: r.idx };
     });
-    let out = joined.map((j) => {
-      const row = {};
-      for (const p of resolved) row[p.out] = j[p.side.qual].values[p.idx];
-      return row;
-    });
+    // ORDER BY sorts the joined rows themselves, so an ordering column need
+    // not be projected; a NULL-filled right side sorts as NULL.
+    let sorted = joined;
     if (st.order) {
       const orders = st.order.map((o) => {
         const r = ref(o.col);
-        return { out: `${r.side.qual}.${r.side.tbl.columns[r.idx].name}`, dir: o.dir };
+        return { side: r.side, idx: r.idx, dir: o.dir };
       });
-      out = [...out].sort((x, y) => {
+      const val = (j, o) => {
+        const t = j[o.side.qual];
+        return t ? t.values[o.idx] : null;
+      };
+      sorted = [...joined].sort((x, y) => {
         for (const o of orders) {
-          const c = compareOrder(x[o.out], y[o.out]);
+          const c = compareOrder(val(x, o), val(y, o));
           if (c !== 0) return c * (o.dir === 'DESC' ? -1 : 1);
         }
         return 0;
       });
     }
+    // project last: a LEFT JOIN row carries NULL for every right column, and
+    // the row object holds exactly the projected keys.
+    let out = sorted.map((j) => {
+      const row = {};
+      for (const p of resolved) {
+        const t = j[p.side.qual];
+        row[p.out] = t ? t.values[p.idx] : null;
+      }
+      return row;
+    });
     if (st.limit !== null) out = out.slice(0, st.limit);
     return out;
   }
@@ -1400,12 +1460,13 @@ export class Database {
     if (st.join) {
       // the access path reported is the left table's, with its own predicates
       const lt = this.tables.get(st.table);
-      where = (st.where || []).filter((w) => !w.col.includes('.') || w.col.split('.')[0] === st.table)
+      const lq = st.alias || st.table;
+      where = (st.where || []).filter((w) => !w.col.includes('.') || w.col.split('.')[0] === lq)
         .map((w) => (w.col.includes('.') ? { ...w, col: w.col.split('.')[1] } : w));
       if (lt) for (const w of where) if (!lt.columns.some((c) => c.name === w.col)) throw new Error(`no such column: ${w.col}`);
     }
     const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, where && where.length ? where : null);
-    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null, join: st.join ? 'nested-loop' : null };
+    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null, join: st.join ? 'nested-loop' : null, joinKind: st.join ? st.join.kind : null };
   }
 
   // The xid below which no live snapshot can see: the smallest open snapshot

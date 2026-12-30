@@ -68,7 +68,7 @@ const OPS = { '=': 'eq', '>': 'gt', '>=': 'gte', '<': 'lt', '<=': 'lte', '!=': '
 // Parse a WHERE clause into a conjunction of {col, op, value} predicates.
 function parseWhere(str) {
   return str.split(/\s+AND\s+/i).map((part) => {
-    const m = /^(\w+)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/.exec(part.trim());
+    const m = /^([\w.]+)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/.exec(part.trim());
     if (!m) throw new Error(`unsupported predicate: ${part}`);
     return { col: m[1], op: OPS[m[2]], value: parseLiteral(m[3]) };
   });
@@ -106,10 +106,10 @@ function compareOrder(a, b) {
 // LIMIT clauses, ignoring keywords inside single-quoted literals.
 function splitSelectClauses(rest) {
   const parts = [];
-  let kind = null;
+  let kind = 'head';
   let buf = '';
   let i = 0;
-  const push = () => { if (kind) parts.push({ kind, text: buf.trim() }); buf = ''; };
+  const push = () => { if (kind && buf.trim()) parts.push({ kind, text: buf.trim() }); buf = ''; };
   while (i < rest.length) {
     const ch = rest[i];
     if (ch === "'") {
@@ -123,7 +123,7 @@ function splitSelectClauses(rest) {
       i = j + 1;
       continue;
     }
-    if (kind === null || /\s/.test(rest[i - 1] || ' ')) {
+    if (kind === 'head' || /\s/.test(rest[i - 1] || ' ')) {
       const tail = rest.slice(i);
       let mm;
       if ((mm = /^WHERE\b/i.exec(tail))) { push(); kind = 'where'; i += mm[0].length; buf = ''; continue; }
@@ -174,8 +174,9 @@ const AGG_FNS = ['COUNT', 'SUM', 'MIN', 'MAX', 'AVG'];
 // column name, or the lower-cased function name.
 function parseProjection(item) {
   let m;
-  if ((m = /^(\w+)(?:\s+AS\s+(\w+))?$/i.exec(item))) {
-    return { kind: 'col', name: m[1], out: m[2] || m[1] };
+  if ((m = /^(?:(\w+)\.)?(\w+)(?:\s+AS\s+(\w+))?$/i.exec(item))) {
+    const ref = m[1] ? `${m[1]}.${m[2]}` : m[2];
+    return { kind: 'col', name: ref, table: m[1] || null, col: m[2], out: m[3] || ref };
   }
   if ((m = /^(COUNT|SUM|MIN|MAX|AVG)\s*\(\s*(\*|\w+)\s*\)(?:\s+AS\s+(\w+))?$/i.exec(item))) {
     const fn = m[1].toUpperCase();
@@ -283,20 +284,41 @@ function parseStatement(sql) {
   if ((m = /^SELECT\s+([\s\S]+?)\s+FROM\s+(\w+)([\s\S]*)$/i.exec(sql))) {
     const proj = m[1].trim();
     const table = m[2];
-    const clauses = splitSelectClauses(m[3] || '');
+    let rest = m[3] || '';
+    let join = null;
+    const jm = /^\s*(?:(INNER|LEFT|RIGHT|FULL|CROSS)\s+)?JOIN\b/i.exec(rest);
+    if (jm) {
+      const kind = (jm[1] || 'INNER').toUpperCase();
+      if (kind !== 'INNER') throw new Error(`only INNER JOIN is supported: ${kind} JOIN`);
+      const after = rest.slice(jm[0].length);
+      const j2 = /^\s*(\w+)\s+ON\s+([\s\S]+)$/i.exec(after);
+      if (!j2) throw new Error('JOIN needs ON <left column> = <right column>');
+      const table2 = j2[1];
+      const jparts = splitSelectClauses(j2[2]);
+      const onText = (jparts.find((c) => c.kind === 'head') || {}).text || '';
+      if (/\bJOIN\b/i.test(onText)) throw new Error('only a two-table JOIN is supported');
+      const onm = /^([\w.]+)\s*=\s*([\w.]+)$/.exec(onText);
+      if (!onm) throw new Error('only equality joins are supported: ON <left column> = <right column>');
+      join = { table: table2, on: [onm[1], onm[2]] };
+      rest = jparts.filter((c) => c.kind !== 'head').map((c) => ` ${c.text}`).join(' ');
+      // rebuild the clause text as "WHERE ...", "ORDER BY ...", etc.
+      const kw = { where: 'WHERE', group: 'GROUP BY', having: 'HAVING', order: 'ORDER BY', limit: 'LIMIT' };
+      rest = jparts.filter((c) => c.kind !== 'head').map((c) => `${kw[c.kind] || c.kind} ${c.text}`).join(' ');
+    }
+    const clauses = splitSelectClauses(rest);
     let projections = null; // null means SELECT *
     if (proj !== '*') {
       projections = splitTopLevel(proj, ',').map(parseProjection);
       if (!projections.length) throw new Error(`unsupported SQL: ${sql}`);
     }
-    const st = { kind: 'select', table, where: null, groupBy: null, having: null, order: null, limit: null, projections };
+    const st = { kind: 'select', table, join, where: null, groupBy: null, having: null, order: null, limit: null, projections };
     for (const c of clauses) {
       if (c.kind === 'where') {
         if (!c.text) throw new Error(`unsupported SQL: ${sql}`);
         st.where = parseWhere(c.text);
       } else if (c.kind === 'group') {
         st.groupBy = splitTopLevel(c.text, ',').map((x) => {
-          if (!/^\w+$/.test(x)) throw new Error(`unsupported GROUP BY: ${x}`);
+          if (!/^[\w.]+$/.test(x)) throw new Error(`unsupported GROUP BY: ${x}`);
           return x;
         });
         if (!st.groupBy.length) throw new Error('GROUP BY needs a column');
@@ -304,7 +326,7 @@ function parseStatement(sql) {
         st.having = parseHaving(c.text);
       } else if (c.kind === 'order') {
         st.order = splitTopLevel(c.text, ',').map((item) => {
-          const om = /^(\w+)(?:\s+(ASC|DESC))?$/i.exec(item);
+          const om = /^([\w.]+)(?:\s+(ASC|DESC))?$/i.exec(item);
           if (!om) throw new Error(`unsupported ORDER BY: ${item}`);
           return { col: om[1], dir: (om[2] || 'ASC').toUpperCase() };
         });
@@ -315,6 +337,7 @@ function parseStatement(sql) {
     }
     const grouped = st.groupBy || (projections && projections.some((p) => p.kind === 'agg'));
     if (st.having && !grouped) throw new Error('HAVING needs GROUP BY or an aggregate');
+    if (join && (grouped || st.having)) throw new Error('JOIN with GROUP BY or aggregates is not supported');
     return st;
   }
   throw new Error(`unsupported SQL: ${sql}`);
@@ -575,6 +598,21 @@ class Snapshot {
     const st = parseStatement(sql);
     if (st.kind !== 'select') throw new Error('snapshot.query takes SELECT');
     const tbl = this.db.tables.get(st.table);
+    if (st.join) return this._joinedQuery(tbl, st);
+    // a qualified name in a single-table query is allowed when it names that table
+    const unqual = (ref) => {
+      if (!ref.includes('.')) return ref;
+      const [q, c] = ref.split('.');
+      if (q !== st.table) throw new Error(`unknown table qualifier: ${q}`);
+      return c;
+    };
+    if (st.projections) {
+      for (const p of st.projections) {
+        if (p.kind === 'col') p.name = unqual(p.name);
+      }
+    }
+    if (st.where) for (const w of st.where) w.col = unqual(w.col);
+    if (st.groupBy) st.groupBy = st.groupBy.map(unqual);
     const rows = this._rows(st.table, st.where);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg'));
     if (grouped) return this._groupedQuery(tbl, rows, st);
@@ -583,6 +621,7 @@ class Snapshot {
     let out = rows;
     if (st.order) {
       for (const o of st.order) {
+        o.col = unqual(o.col);
         if (tbl.columns.findIndex((c) => c.name === o.col) < 0) throw new Error(`no such column: ${o.col}`);
       }
       const pk = tbl.columns.findIndex((c) => c.pk);
@@ -602,6 +641,97 @@ class Snapshot {
       tbl.columns.forEach((c, i) => { row[c.name] = t.values[i]; });
       return row;
     });
+  }
+
+  // INNER JOIN of two tables on one equality. Each side is read with its own
+  // snapshot-visible rows (the left with its WHERE predicates, the right with
+  // its own), then nested loops over the left rows compare the join keys.
+  // There is no hash join, no join ordering and no index-driven join: the
+  // only index use is the ordinary access path for each side's own WHERE.
+  _joinedQuery(tbl, st) {
+    const rtbl = this.db.tables.get(st.join.table);
+    if (!rtbl) throw new Error(`no such table: ${st.join.table}`);
+    const sides = [
+      { qual: st.table, tbl, alias: st.table },
+      { qual: st.join.table, tbl: rtbl, alias: st.join.table },
+    ];
+    const ref = (raw) => {
+      if (raw.includes('.')) {
+        const i = raw.indexOf('.');
+        const q = raw.slice(0, i);
+        const c = raw.slice(i + 1);
+        const side = sides.find((x) => x.qual === q);
+        if (!side) throw new Error(`unknown table qualifier: ${q}`);
+        const idx = side.tbl.columns.findIndex((x) => x.name === c);
+        if (idx < 0) throw new Error(`no such column: ${raw}`);
+        return { side, idx };
+      }
+      const hits = sides.filter((x) => x.tbl.columns.some((c) => c.name === raw));
+      if (!hits.length) throw new Error(`no such column: ${raw}`);
+      if (hits.length > 1) throw new Error(`ambiguous column: ${raw}`);
+      return { side: hits[0], idx: hits[0].tbl.columns.findIndex((c) => c.name === raw) };
+    };
+    // split WHERE predicates by the side they belong to
+    const leftWhere = [];
+    const rightWhere = [];
+    for (const w of st.where || []) {
+      const r = ref(w.col);
+      (r.side.qual === st.table ? leftWhere : rightWhere).push({ col: r.side.tbl.columns[r.idx].name, op: w.op, value: w.value });
+    }
+    // the ON equality must connect the two tables (one column from each)
+    const a = ref(st.join.on[0]);
+    const b = ref(st.join.on[1]);
+    if (a.side.qual === b.side.qual) throw new Error(`join must connect ${st.table} and ${st.join.table}`);
+    const leftKey = a.side.qual === st.table ? a : b;
+    const rightKey = a.side.qual === st.table ? b : a;
+    const leftRows = this._rows(st.table, leftWhere.length ? leftWhere : null);
+    const rightRows = this._rows(st.join.table, rightWhere.length ? rightWhere : null);
+    // nested loop: for each left row scan the right rows and compare the keys
+    const joined = [];
+    for (const lt of leftRows) {
+      const lv = lt.values[leftKey.idx];
+      for (const rt of rightRows) {
+        const rv = rt.values[rightKey.idx];
+        // an equality with NULL is unknown, so a NULL key never matches
+        if (lv === null || rv === null || lv === undefined || rv === undefined) continue;
+        if (compare(lv, rv) !== 0) continue;
+        joined.push({ [st.table]: lt, [st.join.table]: rt });
+      }
+    }
+    // SELECT * lists the left table's columns, then the right's, all qualified
+    let projections = st.projections;
+    if (!projections) {
+      projections = [];
+      for (const side of sides) {
+        for (const c of side.tbl.columns) {
+          projections.push({ kind: 'col', name: `${side.qual}.${c.name}`, out: `${side.qual}.${c.name}` });
+        }
+      }
+    }
+    const resolved = projections.map((p) => {
+      const r = ref(p.name);
+      return { out: p.out, side: r.side, idx: r.idx };
+    });
+    let out = joined.map((j) => {
+      const row = {};
+      for (const p of resolved) row[p.out] = j[p.side.qual].values[p.idx];
+      return row;
+    });
+    if (st.order) {
+      const orders = st.order.map((o) => {
+        const r = ref(o.col);
+        return { out: `${r.side.qual}.${r.side.tbl.columns[r.idx].name}`, dir: o.dir };
+      });
+      out = [...out].sort((x, y) => {
+        for (const o of orders) {
+          const c = compareOrder(x[o.out], y[o.out]);
+          if (c !== 0) return c * (o.dir === 'DESC' ? -1 : 1);
+        }
+        return 0;
+      });
+    }
+    if (st.limit !== null) out = out.slice(0, st.limit);
+    return out;
   }
 
   // GROUP BY (or an aggregate without GROUP BY) over the visible rows.
@@ -1266,8 +1396,16 @@ export class Database {
   explain(sql) {
     const st = parseStatement(sql);
     if (st.kind !== 'select') throw new Error('explain takes SELECT');
-    const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, st.where);
-    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null };
+    let where = st.where;
+    if (st.join) {
+      // the access path reported is the left table's, with its own predicates
+      const lt = this.tables.get(st.table);
+      where = (st.where || []).filter((w) => !w.col.includes('.') || w.col.split('.')[0] === st.table)
+        .map((w) => (w.col.includes('.') ? { ...w, col: w.col.split('.')[1] } : w));
+      if (lt) for (const w of where) if (!lt.columns.some((c) => c.name === w.col)) throw new Error(`no such column: ${w.col}`);
+    }
+    const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, where && where.length ? where : null);
+    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null, join: st.join ? 'nested-loop' : null };
   }
 
   // The xid below which no live snapshot can see: the smallest open snapshot

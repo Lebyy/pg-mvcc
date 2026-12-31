@@ -149,10 +149,10 @@ test('slice 17: self-join still rejects the join forms that stay out', () => {
   const db = Database.open(fresh('self-out'));
   seed(db);
   const base = 'SELECT a.name FROM emp a JOIN emp b ON a.manager_id = b.id';
-  assert.throws(() => db.query('SELECT a.name FROM emp a CROSS JOIN emp b CROSS JOIN emp c'),
-    /only a two-table JOIN is supported/);
-  assert.throws(() => db.query('SELECT a.name FROM emp a JOIN emp b ON a.manager_id = b.id JOIN emp c ON c.id = a.id'),
-    /only a two-table JOIN is supported/);
+  assert.throws(() => db.query('SELECT a.name FROM emp a CROSS JOIN emp b CROSS JOIN emp c CROSS JOIN emp d'),
+    /only a three-table JOIN is supported/);
+  assert.throws(() => db.query('SELECT a.name FROM emp a JOIN emp b ON a.manager_id = b.id JOIN emp c ON c.id = a.id JOIN emp d ON d.id = a.id'),
+    /only a three-table JOIN is supported/);
   assert.throws(() => db.query('SELECT a.name FROM emp a LEFT JOIN emp b USING (manager_id)'),
     /USING is not supported/);
   assert.throws(() => db.query(`${base} ORDER BY 1`), /ORDER BY ordinal is not supported: 1/);

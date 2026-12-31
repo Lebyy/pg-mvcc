@@ -222,13 +222,13 @@ test('slice 20: RIGHT/FULL compose with DISTINCT ON, NULLS placement and explain
 test('slice 20: CROSS, 3-way, USING and the rest of the out-set stay named', () => {
   const db = Database.open(fresh('named'));
   seed(db);
-  // RIGHT/FULL are features now, and CROSS became one in slice 21; a third
-  // table is still the named rejection
+  // RIGHT/FULL are features now, CROSS became one in slice 21 and a third
+  // table in slice 23; a mixed CROSS+ON chain and a fourth table stay named
   assert.throws(() => db.query('SELECT * FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id CROSS JOIN dept d2'),
-    /only a two-table JOIN is supported/);
-  // 3-way join and USING stay out
-  assert.throws(() => db.query('SELECT * FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id JOIN emp x ON x.dept_id = d.id'),
-    /only a two-table JOIN is supported/);
+    /CROSS JOIN and ON JOIN cannot be mixed in a chain/);
+  // a fourth table and USING stay out
+  assert.throws(() => db.query('SELECT * FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id JOIN emp x ON x.dept_id = d.id JOIN dept d3 ON d3.id = d.id'),
+    /only a three-table JOIN is supported/);
   assert.throws(() => db.query('SELECT * FROM emp e RIGHT JOIN dept d USING (id)'), /USING is not supported/);
   // non-equality and multi-predicate ON stay out
   assert.throws(() => db.query('SELECT * FROM emp e RIGHT JOIN dept d ON e.dept_id > d.id'),

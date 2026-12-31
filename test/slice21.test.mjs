@@ -82,9 +82,9 @@ test('slice 21: CROSS JOIN takes no ON clause, and the ON-less forms stay named'
   assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d USING (dept_id)'),
     /USING is not supported/);
   // a third table is still out, in every spelling
-  assert.throws(() => db.query('SELECT * FROM emp e, dept d, dept d2'), /only a two-table JOIN is supported/);
-  assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d CROSS JOIN dept d2'), /only a two-table JOIN is supported/);
-  assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d JOIN emp x ON x.id = e.id'), /only a two-table JOIN is supported/);
+  assert.throws(() => db.query('SELECT * FROM emp e, dept d, dept d2, dept d3'), /only a three-table JOIN is supported/);
+  assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d CROSS JOIN dept d2 CROSS JOIN dept d3'), /only a three-table JOIN is supported/);
+  assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d JOIN emp x ON x.id = e.id'), /only equality joins are supported|CROSS JOIN and ON JOIN cannot be mixed in a chain/);
   // a self CROSS JOIN still needs two distinct aliases
   assert.throws(() => db.query('SELECT * FROM emp CROSS JOIN emp'), /self-join needs distinct aliases: emp/);
   assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN emp e'), /duplicate table alias: e/);

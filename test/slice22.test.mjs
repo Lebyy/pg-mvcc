@@ -160,7 +160,7 @@ test('slice 22: every earlier named rejection and invariant still holds', () => 
   db.exec('CREATE TABLE dept (id INT PRIMARY KEY, name TEXT)');
   for (const [id, name] of [[1, 'eng'], [2, 'ops'], [3, 'empty']]) db.exec(`INSERT INTO dept VALUES (${id}, '${name}')`);
   // the earlier named rejections stay named
-  assert.throws(() => db.query('SELECT * FROM emp, dept, dept d2'), /only a two-table JOIN is supported/);
+  assert.throws(() => db.query('SELECT * FROM emp, dept, dept d2, dept d3'), /only a three-table JOIN is supported/);
   assert.throws(() => db.query('SELECT * FROM emp JOIN dept USING (id)'), /USING is not supported/);
   assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.id > dept.id'), /only equality joins are supported/);
   assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d ON e.dept = d.name'), /CROSS JOIN does not take ON/);

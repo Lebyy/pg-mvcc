@@ -124,15 +124,16 @@ test('slice 13: rejected join forms have named errors, and a join respects snaps
   const db = Database.open(fresh('forms'));
   seed(db);
   // LEFT JOIN became a feature in slice 14, RIGHT/FULL in slice 20, CROSS in
-  // slice 21; a third table is still the named rejection
-  assert.throws(() => db.query('SELECT * FROM emp, dept, dept d2'),
-    /only a two-table JOIN is supported/);
+  // slice 21, and a third table became a feature in slice 23; a fourth
+  // table is still the named rejection
+  assert.throws(() => db.query('SELECT * FROM emp, dept, dept d2, dept d3'),
+    /only a three-table JOIN is supported/);
   assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.salary > dept.id'),
     /only equality joins are supported/);
   assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.id = emp.id'),
     /join must connect emp and dept/);
-  assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id JOIN dept ON dept.id = emp.id'),
-    /only a two-table JOIN is supported/);
+  assert.throws(() => db.query('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id JOIN dept d2 ON d2.id = emp.id JOIN dept d3 ON d3.id = emp.id'),
+    /only a three-table JOIN is supported/);
   // JOIN + GROUP BY became a feature in slice 15; a grouped join now returns groups
   assert.deepEqual(db.query('SELECT dept.name AS team, COUNT(*) AS n FROM emp JOIN dept ON emp.dept_id = dept.id GROUP BY dept.name ORDER BY team'),
     [{ team: 'eng', n: 2 }, { team: 'ops', n: 1 }]);

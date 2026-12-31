@@ -96,9 +96,67 @@ function compareKey(a, b) {
 // probed with the left rows. A CROSS first step has no key, and every later
 // step stays the nested loop. explain() and the executor both read this, so
 // the reported plan cannot drift from the code.
-function joinPlanOf(st) {
+function pkOf(tbl) {
+  return tbl.columns.findIndex((c) => c.pk);
+}
+
+// True when `tbl` carries exactly one secondary index and it is a single
+// column named `colName`. A composite index (a, b) is not probed by the
+// slice-31 join: only a single-column index narrows one equality key.
+function secondarySingleColumn(tbl, colName) {
+  const sec = tbl && tbl.secondary;
+  if (!sec || sec.length !== 1) return false;
+  const parts = sec[0].split(',');
+  return parts.length === 1 && parts[0] === colName;
+}
+
+// Which side of a first-step ON equality belongs to the new (right) table,
+// and its column name. null when the equality does not connect the new table
+// to the left table (or is ambiguous), so the caller falls back to hash.
+function addedOnColumn(db, st, j) {
+  const leftQual = st.alias || st.table;
+  const rightQual = j.alias || j.table;
+  const lt = db.tables.get(st.table);
+  const rt = db.tables.get(j.table);
+  if (!lt || !rt) return null;
+  const parts = j.on.map((raw) => {
+    const i = raw.indexOf('.');
+    return i >= 0 ? { qual: raw.slice(0, i), col: raw.slice(i + 1) } : { qual: null, col: raw };
+  });
+  const sideOf = (p) => {
+    if (p.qual !== null) return p.qual === rightQual ? 'new' : (p.qual === leftQual ? 'old' : null);
+    const inL = lt.columns.some((c) => c.name === p.col);
+    const inR = rt.columns.some((c) => c.name === p.col);
+    if (inR && !inL) return 'new';
+    if (inL && !inR) return 'old';
+    return null;
+  };
+  const s0 = sideOf(parts[0]);
+  const s1 = sideOf(parts[1]);
+  if (s0 === null || s1 === null || s0 === s1) return null;
+  return s0 === 'new' ? parts[0].col : parts[1].col;
+}
+
+// The column a first join step can probe through a single-column secondary
+// index on the right side, or null when it must hash or loop instead.
+function indexProbeColumn(db, st, j) {
+  const col = addedOnColumn(db, st, j);
+  if (!col) return null;
+  return secondarySingleColumn(db.tables.get(j.table), col) ? col : null;
+}
+
+function joinPlanOf(st, db) {
   const joins = st.joins && st.joins.length ? st.joins : (st.join ? [st.join] : []);
-  return joins.map((j, i) => (i === 0 && j.kind !== 'cross' && j.on ? 'hash' : 'nested-loop'));
+  return joins.map((j, i) => {
+    if (i !== 0 || j.kind === 'cross' || !j.on) return 'nested-loop';
+    // slice 31: index-driven join on the first step. When the added (right)
+    // side's equality column carries a single-column secondary index, the
+    // executor probes that index once per accumulated row instead of scanning
+    // the right table. It is a distinct plan value so it is never confused
+    // with the hash join or the nested loop.
+    if (db && indexProbeColumn(db, st, j)) return 'index-nested-loop';
+    return 'hash';
+  });
 }
 
 // Bounded top-N: keep only the best `k` rows under `cmp` (negative = a comes
@@ -1363,14 +1421,30 @@ class Snapshot {
       }
       const earlier = aIsNew ? b : a;
       const added = aIsNew ? a : b;
-      return { earlier, added };
+      // slice 31: a first step whose added column carries a single-column
+      // secondary index probes that index per accumulated row. Only step 0:
+      // a later step of a chain stays the nested loop, and a composite index
+      // is not probed by this path.
+      const indexCol = i === 1 && secondarySingleColumn(side.tbl, side.tbl.columns[added.idx].name)
+        ? side.tbl.columns[added.idx].name : null;
+      return { earlier, added, indexCol };
     });
+    // the first join step's index probe flag lives on the side object so the
+    // executor and joinPlanOf agree on when it applies (same predicate)
+    for (let i = 1; i < sides.length; i++) {
+      sides[i].onIndex = i === 1 && keys[i] !== null && keys[i].indexCol !== null;
+      sides[i].indexCol = sides[i].onIndex ? keys[i].indexCol : null;
+    }
     // nested loop, left-deep: accumulate the joined rows stage by stage
     let joined = null;
     for (let i = 0; i < sides.length; i++) {
       const side = sides[i];
       const scanWhere = pushDown && whereBySide[i].length ? whereBySide[i] : null;
-      const rows = this._rows(side.table, scanWhere);
+      // the index probe reads the right side's tuples straight from the
+      // index, so it does not need the full scan for an INNER/LEFT first
+      // step; RIGHT/FULL still need the unmatched rows from the scan.
+      const probeOnly = i === 1 && side.onIndex && (side.kind === 'inner' || side.kind === 'left');
+      const rows = probeOnly ? null : this._rows(side.table, scanWhere);
       if (i === 0) {
         joined = rows.map((t) => ({ [side.qual]: t }));
         continue;
@@ -1385,7 +1459,65 @@ class Snapshot {
       }
       const { earlier, added } = keys[i];
       const keyVal = (row) => (row[earlier.side.qual] ? row[earlier.side.qual].values[earlier.idx] : null);
-      if (i === 1) {
+      if (i === 1 && side.onIndex) {
+        // index-driven join (slice 31): probe the right side's single-column
+        // secondary index once per accumulated row, instead of scanning the
+        // whole right table. The index only narrows which tuples to look at;
+        // visibility and the newest-visible-version rule are still checked
+        // per tuple, exactly like _rows. LEFT/RIGHT/FULL keep their NULL-fill
+        // and the matched set makes the unmatched-right pass linear. A NULL
+        // key is skipped on both sides (NULL = anything is unknown).
+        const idx = this.db._index(side.table, side.indexCol);
+        idx._sync();
+        const pk = pkOf(side.tbl);
+        // the newest-visible-version rule, precomputed once for the right
+        // table (same rule as _rows, same O(M) scan, not O(M) per probe)
+        const superseded = new Set();
+        if (pk >= 0) {
+          const newest = new Map();
+          for (const u of side.tbl.tuples) {
+            if (u.table !== side.table || !this._visible(u)) continue;
+            const pkv = u.values[pk];
+            const prev = newest.get(pkv);
+            if (!prev) newest.set(pkv, u);
+            else if (u.xmin > prev.xmin) { superseded.add(prev); newest.set(pkv, u); }
+            else superseded.add(u);
+          }
+        }
+        const matchedRight = new Set();
+        for (const row of joined) {
+          const lv = keyVal(row);
+          if (lv === null || lv === undefined) {
+            if (side.kind === 'left' || side.kind === 'full') next.push({ ...row, [side.qual]: null });
+            continue;
+          }
+          idx.keyReads++;
+          const tuples = idx.byKey.get(idx._mapKey(lv)) || [];
+          let matched = false;
+          for (const t of tuples) {
+            if (!this._visible(t)) continue;
+            if (superseded.has(t)) continue;
+            // a WHERE pushed into the right side's scan still filters the
+            // probed tuples: same predicate, same result as the full scan
+            if (scanWhere && !scanWhere.every((p) => matchPredicate(t.values[p.idx], p))) continue;
+            matched = true;
+            matchedRight.add(t);
+            next.push({ ...row, [side.qual]: t });
+          }
+          if (!matched && (side.kind === 'left' || side.kind === 'full')) {
+            next.push({ ...row, [side.qual]: null });
+          }
+        }
+        if (side.kind === 'right' || side.kind === 'full') {
+          for (const rt of rows) {
+            if (matchedRight.has(rt)) continue;
+            const m = {};
+            for (const s2 of sides) m[s2.qual] = null;
+            m[side.qual] = rt;
+            next.push(m);
+          }
+        }
+      } else if (i === 1) {
         // hash join on the first step only, built on the RIGHT side. Slice 25
         // built on the smaller side instead; measured, that lost at N=200/
         // 1000/2000 because re-emitting left-major order costs more than the
@@ -2411,7 +2543,7 @@ export class Database {
       orderPath = idx.hasNull ? 'index-limit-stream-null' : 'index-limit-stream';
     }
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
-    const joinSteps = st.join ? joinPlanOf(st) : null;
+    const joinSteps = st.join ? joinPlanOf(st, this) : null;
     const build = st.join ? this._joinBuildInfo(st) : { buildSide: null, joinRows: null };
     // the heuristic's pick vs what the executor actually builds: slice 25
     // built on the smaller side, slice 26 hashes the right side again
@@ -2436,7 +2568,7 @@ export class Database {
   // `joinRows` is [left, right] and null unless the first step is a hash.
   _joinBuildInfo(st) {
     const joins = st.joins && st.joins.length ? st.joins : (st.join ? [st.join] : []);
-    const steps = joinPlanOf(st);
+    const steps = joinPlanOf(st, this);
     if (!steps.length || steps[0] !== 'hash') return { buildSide: null, joinRows: null };
     const sides = [
       { qual: st.alias || st.table, table: st.table, kind: null },

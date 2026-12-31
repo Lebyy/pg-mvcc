@@ -270,9 +270,64 @@ sorted map's last key (`nullIndex === keys.length - nullCount`; otherwise the
 slice-28 whole-key-list walk runs and says `'index-limit'`), the index is
 still a sorted map, not a B-tree, and the cursor still materialises the rows.
 
+
+## Slice 31 — index-driven join (first-step equality, right side indexed)
+
+Shape: `l (id INT PRIMARY KEY, k INT)` with `N` rows (`l.k = i % M`) and
+`r (id INT PRIMARY KEY, k INT, note TEXT)` with `M = N/5` rows (one row per
+key), `CREATE INDEX ON r (k)`. Query:
+`SELECT * FROM l JOIN r ON l.k = r.k` — every left row matches exactly one
+right row, so output rows = `N`.
+
+Metric: **index keys touched** (`indexStats('r','k').keyReads` delta) — the
+probe reads one index key per left row. The hash join (before) reads **0**
+index keys because it scans the whole right table (`M` rows) instead. So the
+comparison is **right rows scanned vs index keys probed**: hash touches `M`
+heap rows and 0 index keys; the probe touches `N` index keys and skips the
+heap scan. `before` = `504a07d` (hash join), `after` = the slice-31 working
+tree. Each side runs in **its own Node process** (module + GC isolation),
+7 timed runs, median; data built once per shape and copied per side.
+Node v24.22.3, arm64, macOS 27.2.1.
+
+| N | M | rows | hash: right rows scanned | probe: index keys read | hash ms | probe ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 40 | 200 | 40 | 200 | 0.47 | 0.45 |
+| 1000 | 200 | 1000 | 200 | 1000 | 6.68 | 7.46 |
+| 5000 | 1000 | 5000 | 1000 | 5000 | 167.52 | 179.09 |
+| 20000 | 4000 | 20000 | 4000 | 20000 | 3021.78 | 909.91 |
+| **200** | **1** | **200** | **1** | **200** | **0.41** | **0.31** |
+
+Reading the table honestly:
+
+- The probe reads **one index key per left row** (200 / 1000 / 5000 / 20000)
+  and never walks the right table. That is the claim: the right side is
+  reached by index key, not by a full scan.
+- **The last row is a loss on the metric**: `M = 1`, selectivity 1 — the
+  hash join scans **1** right row while the probe reads **200** index keys.
+  A small right table with a very selective key loses; the probe does not
+  check how big the right side is. (It still lands at 0.31 ms vs 0.41 ms
+  here, which is noise-level; the metric that matters is the key count.)
+- **ms is not a blanket win**: `N=200/1000/5000` are within noise
+  (0.45 vs 0.47, 7.46 vs 6.68, 179 vs 168). At `N=20000` the hash side is
+  ~3× slower, but that is the pre-existing `_rows` scan doing its
+  newest-visible-version check over `M = 4000` tuples (`M²` comparisons),
+  which the probe path skips because it reads from the index — not a claim
+  that the probe is intrinsically 3× faster.
+- No claim is made for a composite index, a non-indexed right key, a
+  non-equality `ON`, or step 2+ of a three-table chain: those keep the
+  hash join / nested loop and read no index keys.
+
+Method notes: the interleaved single-process harness used for slices 25–30
+was **not** used here — with two module instances in one process the ms
+numbers were dominated by cross-module GC, so each side runs in its own
+process. Reproduce with `node /tmp/bench31.mjs <before>/src/index.js
+<after>/src/index.js`; before worktree `git worktree add /tmp/pgmvcc-504a07d
+504a07d`.
+
 ## Reproducing
 
-- Bench scripts: `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
+- Bench scripts: `/tmp/bench31.mjs` (slice 31 key-read table, before `504a07d`
+  vs after, each side in its own process) and `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
   slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table) `/tmp/bench28.mjs`
   (interleaved slice 28 table) and `/tmp/bench29.mjs` (slice 29 key-read
   table); all import
@@ -283,6 +338,7 @@ still a sorted map, not a B-tree, and the cursor still materialises the rows.
   `git worktree add /tmp/pgmvcc-e260d59 e260d59` and
   `git worktree add /tmp/pgmvcc-0d73eca 0d73eca` and
   `git worktree add /tmp/pgmvcc-e310c49 e310c49` and
-  `git worktree add /tmp/pgmvcc-4a247dc 4a247dc`.
+  `git worktree add /tmp/pgmvcc-4a247dc 4a247dc` and
+  `git worktree add /tmp/pgmvcc-504a07d 504a07d`.
 - Node version: v24.22.3 (`node --version`); numbers vary ±10% run to run on this machine,
   which is why the deltas above are read as noise unless they are large and consistent.

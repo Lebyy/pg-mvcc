@@ -255,8 +255,8 @@ test('slice 16: what stays out keeps its named rejection', () => {
   const db = Database.open(fresh('reject'));
   seed(db);
   const j = 'FROM emp e JOIN dept d ON e.dept_id = d.id';
-  assert.throws(() => db.query(`SELECT COUNT(*) AS n FROM emp e CROSS JOIN dept d`),
-    /only INNER, LEFT, RIGHT or FULL JOIN are supported: CROSS JOIN/);
+  assert.throws(() => db.query(`SELECT COUNT(*) AS n FROM emp e CROSS JOIN dept d CROSS JOIN dept d2`),
+    /only a two-table JOIN is supported/);
   // self-join with distinct aliases became a feature in slice 17; without aliases it is named
   assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp JOIN emp ON emp.dept_id = emp.id'),
     /self-join needs distinct aliases: emp/);

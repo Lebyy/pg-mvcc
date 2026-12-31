@@ -162,9 +162,10 @@ test('slice 15: bad grouped-join forms keep named errors', () => {
   assert.throws(() => db.query('SELECT d.name AS team, SUM(e.nope) AS n FROM emp e JOIN dept d ON e.dept_id = d.id GROUP BY d.name'),
     /no such column: e\.nope/);
   // join forms still rejected
-  // RIGHT/FULL became features in slice 20; CROSS is still the named rejection
-  assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp e CROSS JOIN dept d'),
-    /only INNER, LEFT, RIGHT or FULL JOIN are supported: CROSS JOIN/);
+  // RIGHT/FULL became features in slice 20, CROSS in slice 21; a third table
+  // is still the named rejection
+  assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp e CROSS JOIN dept d CROSS JOIN dept d2'),
+    /only a two-table JOIN is supported/);
   // self-join with distinct aliases became a feature in slice 17; without aliases it is named
   assert.throws(() => db.query('SELECT COUNT(*) AS n FROM emp JOIN emp ON emp.dept_id = emp.id'),
     /self-join needs distinct aliases: emp/);

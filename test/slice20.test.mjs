@@ -222,9 +222,10 @@ test('slice 20: RIGHT/FULL compose with DISTINCT ON, NULLS placement and explain
 test('slice 20: CROSS, 3-way, USING and the rest of the out-set stay named', () => {
   const db = Database.open(fresh('named'));
   seed(db);
-  // RIGHT/FULL are features now; CROSS is still the named rejection
-  assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d ON e.dept_id = d.id'),
-    /only INNER, LEFT, RIGHT or FULL JOIN are supported: CROSS JOIN/);
+  // RIGHT/FULL are features now, and CROSS became one in slice 21; a third
+  // table is still the named rejection
+  assert.throws(() => db.query('SELECT * FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id CROSS JOIN dept d2'),
+    /only a two-table JOIN is supported/);
   // 3-way join and USING stay out
   assert.throws(() => db.query('SELECT * FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id JOIN emp x ON x.dept_id = d.id'),
     /only a two-table JOIN is supported/);

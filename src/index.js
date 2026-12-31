@@ -415,7 +415,32 @@ function parseStatement(sql) {
     if (jm) {
       const after = jm[1];
       const kind = (jm[2] || 'INNER').toUpperCase();
-      if (!['INNER', 'LEFT', 'RIGHT', 'FULL'].includes(kind)) throw new Error(`only INNER, LEFT, RIGHT or FULL JOIN are supported: ${kind} JOIN`);
+      if (!['INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS'].includes(kind)) throw new Error(`only INNER, LEFT, RIGHT or FULL JOIN are supported: ${kind} JOIN`);
+      if (kind === 'CROSS') {
+        const cm = /^\s*CROSS\s+JOIN\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?([\s\S]*)$/i.exec(after);
+        if (!cm) throw new Error(`unsupported SQL: ${sql}`);
+        let table2 = cm[1];
+        let rightAlias = cm[2] || null;
+        let tail = (cm[3] || '').trim();
+        if (rightAlias && RESERVED.test(rightAlias)) { tail = `${rightAlias} ${tail}`.trim(); rightAlias = null; }
+        // a CROSS JOIN pairs every row with every row; an ON clause would
+        // filter that product, so it is rejected by name rather than ignored
+        if (/^ON\b/i.test(tail)) throw new Error('CROSS JOIN does not take ON');
+        if (/\bUSING\b/i.test(tail)) throw new Error('USING is not supported');
+        if (/\bJOIN\b/i.test(tail) || tail.startsWith(',')) throw new Error('only a two-table JOIN is supported');
+        if (leftTable === table2) {
+          if (!leftAlias || !rightAlias) throw new Error(`self-join needs distinct aliases: ${leftTable}`);
+          if (leftAlias === rightAlias) throw new Error(`duplicate table alias: ${leftAlias}`);
+        }
+        const leftName = leftAlias || leftTable;
+        const rightName = rightAlias || table2;
+        if (leftName === rightName) throw new Error(`duplicate table alias: ${leftName}`);
+        join = { table: table2, alias: rightAlias, kind: 'cross', on: null };
+        const jparts = splitSelectClauses(tail);
+        const kw = { where: 'WHERE', group: 'GROUP BY', having: 'HAVING', order: 'ORDER BY', limit: 'LIMIT' };
+        rest = jparts.filter((c) => c.kind !== 'head').map((c) => `${kw[c.kind] || c.kind} ${c.text}`).join(' ');
+        if (tail && !jparts.some((c) => c.kind !== 'head')) throw new Error(`unsupported SQL: ${sql}`);
+      } else {
       const j2 = /^\s*(?:(?:INNER|LEFT|RIGHT|FULL)\s+)?(?:OUTER\s+)?JOIN\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?\s+ON\s+([\s\S]+)$/i.exec(after);
       if (!j2) {
         if (/\bUSING\b/i.test(after)) throw new Error('USING is not supported');
@@ -444,6 +469,30 @@ function parseStatement(sql) {
       // rebuild the clause text as "WHERE ...", "ORDER BY ...", etc.
       const kw = { where: 'WHERE', group: 'GROUP BY', having: 'HAVING', order: 'ORDER BY', limit: 'LIMIT' };
       rest = jparts.filter((c) => c.kind !== 'head').map((c) => `${kw[c.kind] || c.kind} ${c.text}`).join(' ');
+      }
+    } else if (/^\s*,/.test(rest)) {
+      // the comma form: `FROM a, b` is a CROSS JOIN with no ON clause
+      const cm = /^\s*,\s*(\w+)(?:\s+(?:AS\s+)?(\w+))?([\s\S]*)$/i.exec(rest);
+      if (!cm) throw new Error(`unsupported SQL: ${sql}`);
+      let table2 = cm[1];
+      let rightAlias = cm[2] || null;
+      let tail = (cm[3] || '').trim();
+      if (rightAlias && RESERVED.test(rightAlias)) { tail = `${rightAlias} ${tail}`.trim(); rightAlias = null; }
+      if (/^ON\b/i.test(tail)) throw new Error('CROSS JOIN does not take ON');
+      if (/\bUSING\b/i.test(tail)) throw new Error('USING is not supported');
+      if (/\bJOIN\b/i.test(tail) || tail.startsWith(',')) throw new Error('only a two-table JOIN is supported');
+      if (leftTable === table2) {
+        if (!leftAlias || !rightAlias) throw new Error(`self-join needs distinct aliases: ${leftTable}`);
+        if (leftAlias === rightAlias) throw new Error(`duplicate table alias: ${leftAlias}`);
+      }
+      const leftName = leftAlias || leftTable;
+      const rightName = rightAlias || table2;
+      if (leftName === rightName) throw new Error(`duplicate table alias: ${leftName}`);
+      join = { table: table2, alias: rightAlias, kind: 'cross', on: null };
+      const jparts = splitSelectClauses(tail);
+      const kw = { where: 'WHERE', group: 'GROUP BY', having: 'HAVING', order: 'ORDER BY', limit: 'LIMIT' };
+      rest = jparts.filter((c) => c.kind !== 'head').map((c) => `${kw[c.kind] || c.kind} ${c.text}`).join(' ');
+      if (tail && !jparts.some((c) => c.kind !== 'head')) throw new Error(`unsupported SQL: ${sql}`);
     }
     const clauses = splitSelectClauses(rest);
     let projections = null; // null means SELECT *
@@ -861,25 +910,55 @@ class Snapshot {
       const r = ref(w.col);
       (r.side === sides[0] ? leftWhere : rightWhere).push({ col: r.side.tbl.columns[r.idx].name, op: w.op, value: w.value });
     }
-    // the ON equality must connect the two tables (one column from each)
-    const a = ref(st.join.on[0]);
-    const b = ref(st.join.on[1]);
-    if (a.side.qual === b.side.qual) throw new Error(`join must connect ${sides[0].qual} and ${sides[1].qual}`);
-    const leftKey = a.side === sides[0] ? a : b;
-    const rightKey = a.side === sides[0] ? b : a;
+    // the ON equality must connect the two tables (one column from each);
+    // a CROSS JOIN has no ON, so it has no key at all
+    const cross = st.join.kind === 'cross';
+    let leftKey = null;
+    let rightKey = null;
+    if (!cross) {
+      const a = ref(st.join.on[0]);
+      const b = ref(st.join.on[1]);
+      if (a.side.qual === b.side.qual) throw new Error(`join must connect ${sides[0].qual} and ${sides[1].qual}`);
+      leftKey = a.side === sides[0] ? a : b;
+      rightKey = a.side === sides[0] ? b : a;
+    }
     const outer = st.join.kind === 'left' || st.join.kind === 'right' || st.join.kind === 'full';
     const leftRows = this._rows(st.table, !outer && leftWhere.length ? leftWhere : null);
     // For an INNER JOIN both sides' WHERE may filter their own scan (same
     // result, fewer rows). For an outer join a predicate must run after the
     // join, or a NULL-filled row would survive a predicate its missing side
     // never met: RIGHT keeps unmatched right rows, FULL keeps both sides.
-    const rightScanWhere = outer ? null : (rightWhere.length ? rightWhere : null);
+    const rightScanWhere = outer || cross ? null : (rightWhere.length ? rightWhere : null);
     let rightRows = this._rows(st.join.table, rightScanWhere);
     // nested loop: for each left row scan the right rows and compare the keys
     const leftQual = sides[0].qual;
     const rightQual = sides[1].qual;
     const joined = [];
+    if (cross) {
+      // cartesian product: left-major then right. A NULL key is an ordinary
+      // value, so a left row with a NULL key still pairs with every right
+      // row; the rows are fully materialised and there is no hash join.
+      for (const lt of leftRows) {
+        for (const rt of rightRows) joined.push({ [leftQual]: lt, [rightQual]: rt });
+      }
+      // WHERE on a CROSS JOIN runs after the product (no ON to push through)
+      if (leftWhere.length || rightWhere.length) {
+        for (let i = joined.length - 1; i >= 0; i--) {
+          const j = joined[i];
+          const keepL = leftWhere.every((w) => {
+            const ci = tbl.columns.findIndex((c) => c.name === w.col);
+            return matchPredicate(j[leftQual].values[ci], w);
+          });
+          const keepR = rightWhere.every((w) => {
+            const ci = rtbl.columns.findIndex((c) => c.name === w.col);
+            return matchPredicate(j[rightQual].values[ci], w);
+          });
+          if (!keepL || !keepR) joined.splice(i, 1);
+        }
+      }
+    }
     for (const lt of leftRows) {
+      if (cross) break;
       const lv = lt.values[leftKey.idx];
       let matched = false;
       for (const rt of rightRows) {

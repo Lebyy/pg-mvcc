@@ -168,9 +168,10 @@ test('slice 14: LEFT JOIN keeps the slice 11/12 ordering rules and LIMIT applies
 test('slice 14: bad alias and join forms keep named errors', () => {
   const db = Database.open(fresh('forms'));
   seed(db);
-  // RIGHT/FULL became features in slice 20; CROSS is still the named rejection
-  assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d'),
-    /only INNER, LEFT, RIGHT or FULL JOIN are supported: CROSS JOIN/);
+  // RIGHT/FULL became features in slice 20, CROSS in slice 21; a third table
+  // is still the named rejection
+  assert.throws(() => db.query('SELECT * FROM emp e CROSS JOIN dept d CROSS JOIN dept d2'),
+    /only a two-table JOIN is supported/);
   assert.throws(() => db.query('SELECT * FROM emp e JOIN dept d ON e.salary > d.id'),
     /only equality joins are supported/);
   assert.throws(() => db.query('SELECT * FROM emp e JOIN dept d ON e.id = e.dept_id'),

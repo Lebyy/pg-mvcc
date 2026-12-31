@@ -157,6 +157,28 @@ function usesTopN(st) {
   return st.order && st.limit !== null && !st.distinct;
 }
 
+// A single-column secondary index can supply the ORDER for the one shape
+// `ORDER BY <indexed col> [ASC|DESC] [NULLS ...] LIMIT n` with no WHERE, no
+// grouping and no DISTINCT: read the keys in order and stop at n. Everything
+// else (a predicate, a second sort key, a non-indexed column, a composite
+// index, DISTINCT, a join or a grouped query) falls back to the top-N heap
+// or the full sort. The index only orders the keys; snapshot visibility and
+// "newest visible version" are still decided per tuple.
+function indexOrderOf(st, tbl) {
+  if (!st.order || st.order.length !== 1 || st.limit === null || st.distinct) return null;
+  if (st.where || st.groupBy) return null;
+  if (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr')) return null;
+  let col = st.order[0].col;
+  if (col.includes('.')) {
+    const [q, c] = col.split('.');
+    if (q !== (st.alias || st.table)) return null;
+    col = c;
+  }
+  if (tbl.columns.findIndex((c) => c.name === col) < 0) return null;
+  if (!(tbl.secondary || []).includes(col)) return null;
+  return { col, dir: st.order[0].dir, nulls: st.order[0].nulls };
+}
+
 // The output key that carries a DISTINCT ON column: the projection's output
 // name when the column was projected, otherwise the column name itself.
 function distinctKeyOf(row, col, st) {
@@ -1067,6 +1089,45 @@ class Snapshot {
     return this.committed.has(t.xmin) && t.xmin < this.xid
       && (t.xmax === 0 || t.xmax >= this.xid || !this.committed.has(t.xmax));
   }
+  // Rows in the order the secondary index supplies: non-NULL keys in index
+  // order (reversed for DESC), NULLs placed per the explicit NULLS clause or
+  // the default (last for ASC, first for DESC), ties broken on the primary
+  // key ascending — the same order compareItem + the sort's tie-break give.
+  // Stops as soon as `limit` rows are collected.
+  _indexOrderedRows(table, col, dir, nulls, limit) {
+    const tbl = this.db.tables.get(table);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    const idx = this.db._index(table, col);
+    idx._sync();
+    const nonNull = idx.keys.filter((k) => k !== null && k !== undefined);
+    const hasNull = nonNull.length !== idx.keys.length;
+    const asc = dir !== 'DESC';
+    const nullsFirst = nulls ? nulls === 'FIRST' : !asc;
+    const parts = [];
+    if (hasNull && nullsFirst) parts.push(null);
+    const keys = asc ? nonNull : nonNull.slice().reverse();
+    for (const k of keys) parts.push(k);
+    if (hasNull && !nullsFirst) parts.push(null);
+    const out = [];
+    for (const k of parts) {
+      if (out.length >= limit) break;
+      const tuples = idx.byKey.get(idx._mapKey(k)) || [];
+      const visible = [];
+      for (const t of tuples) {
+        if (!this._visible(t)) continue;
+        if (pk >= 0 && tbl.tuples.some((u) => u !== t && u.table === table
+          && u.values[pk] === t.values[pk] && this._visible(u) && u.xmin > t.xmin)) continue;
+        visible.push(t);
+      }
+      visible.sort((a, b) => (pk >= 0 ? compare(a.values[pk], b.values[pk]) : 0));
+      for (const t of visible) {
+        if (out.length >= limit) break;
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
   query(sql) {
     const st = parseStatement(sql);
     if (st.kind !== 'select') throw new Error('snapshot.query takes SELECT');
@@ -1092,7 +1153,10 @@ class Snapshot {
       if (e) return `${e.fn}(${unqual(e.col)})`;
       return unqual(g);
     });
-    const rows = this._rows(st.table, st.where);
+    // an ordered secondary index can supply both the rows and their order
+    // for the one shape it covers, so the heap read is skipped entirely
+    const idxOrder = indexOrderOf(st, tbl);
+    const rows = idxOrder ? null : this._rows(st.table, st.where);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
     if (grouped) return this._groupedQuery(tbl, rows, st);
     // plain SELECT: sort every surviving row, then limit — unless a LIMIT
@@ -1100,7 +1164,10 @@ class Snapshot {
     // only the best `limit` rows and the full sort is skipped. The index (if
     // any) only narrowed which rows were read; ordering is still in memory.
     let out = rows;
-    if (st.order) {
+    if (idxOrder) {
+      // the ordered index read replaces both the heap read and the sort
+      out = this._indexOrderedRows(st.table, idxOrder.col, idxOrder.dir, idxOrder.nulls, st.limit);
+    } else if (st.order) {
       for (const o of st.order) {
         o.col = unqual(o.col);
         if (tbl.columns.findIndex((c) => c.name === o.col) < 0) throw new Error(`no such column: ${o.col}`);
@@ -2248,6 +2315,7 @@ export class Database {
       if (lt) for (const w of where) if (!lt.columns.some((c) => c.name === w.col)) throw new Error(`no such column: ${w.col}`);
     }
     const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, where && where.length ? where : null);
+    const idxOrder = st.join ? null : indexOrderOf(st, this.tables.get(st.table));
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
     const joinSteps = st.join ? joinPlanOf(st) : null;
     const build = st.join ? this._joinBuildInfo(st) : { buildSide: null, joinRows: null };
@@ -2255,9 +2323,9 @@ export class Database {
     // built on the smaller side, slice 26 hashes the right side again
     const builtSide = build.buildSide === null ? null : 'right';
     return {
-      plan: plan.plan,
-      column: plan.column,
-      order: usesTopN(st) ? 'top-n' : (st.order ? 'sort' : null),
+      plan: idxOrder ? 'secondary-index' : plan.plan,
+      column: idxOrder ? idxOrder.col : plan.column,
+      order: idxOrder ? 'index-limit' : (usesTopN(st) ? 'top-n' : (st.order ? 'sort' : null)),
       join: joinSteps ? joinSteps[0] : null,
       joinKind: st.join ? st.join.kind : null,
       joinSteps,

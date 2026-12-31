@@ -130,13 +130,59 @@ loop, was noisier and had `ORDER BY v N=4000` at `+6%`; that hoist is part of th
 and helps both the heap and the full sort. No index-ordered merge: every surviving row is
 still read and compared once (`O(n log k)`).
 
+
+## Slice 28 — ordered secondary-index scan vs top-N heap (`ORDER BY <indexed> LIMIT n`)
+
+Interleaved harness (`/tmp/bench28.mjs`: before/after alternating within the same
+trial, 7 runs, median, one warm query per side), `before` = `0d73eca` (slice 27:
+heap read + bounded top-N heap), `after` = working tree (slice 28: secondary-index
+read in key order, stop at `LIMIT`, no heap read, no sort). Shape: one table
+`t (id INT PRIMARY KEY, v INT, w TEXT)` with `N` rows, `v = (i * 7919) % 100000`,
+`w = 'w' || (i % 1000)`, `CREATE INDEX ON t (v)`; Node v24.22.3, this Mac.
+Rows = rows returned.
+
+| Query | N | Rows | Before (ms) | After (ms) |
+|---|---|---|---|---|
+| `ORDER BY v LIMIT 10` | 1000 | 10 | 7.34 | 0.19 |
+| | 2000 | 10 | 23.51 | 0.16 |
+| | 4000 | 10 | 33.80 | 0.43 |
+| `ORDER BY v DESC LIMIT 10` | 1000 | 10 | 7.40 | 0.14 |
+| | 2000 | 10 | 23.56 | 0.15 |
+| | 4000 | 10 | 30.57 | 0.32 |
+| `ORDER BY v LIMIT 100` | 1000 | 100 | 6.56 | 0.68 |
+| | 2000 | 100 | 23.43 | 1.15 |
+| | 4000 | 100 | 30.46 | 2.38 |
+| **control** `ORDER BY w LIMIT 10` (unindexed) | 1000 | 10 | 5.75 | 5.82 |
+| | 2000 | 10 | 23.43 | 23.05 |
+| | 4000 | 10 | 30.00 | 93.25* |
+
+\* The control at `N=4000` is an outlier from a single run; a separate 15-run
+interleaved re-run of that one case gave **before 31.60 ms / after 30.73 ms**
+(before runs `31.0 31.0 31.1 31.1 31.2 31.3 31.3 31.6 32.0 32.1 33.0 33.8 35.9 67.2 100.0`,
+after runs `30.1 30.2 30.3 30.3 30.5 30.6 30.7 30.7 30.7 30.9 31.1 31.1 31.3 69.6 113.1`).
+Both sides show the same two slow tails, so the control is flat and the after side
+of the first run was simply one of those tails.
+
+**Honest reading: a large, consistent win on the one shape claimed** — the indexed
+path skips the heap read and the sort, so `ORDER BY v LIMIT 10` is ~40–150× faster
+at `N=1000..4000` (0.14–0.43 ms vs 7–34 ms) and `LIMIT 100` scales with the limit
+(0.68–2.38 ms). The control (unindexed `ORDER BY w LIMIT 10`) is flat at the median,
+so the win is the index path, not drift. **This does not generalize:** any `WHERE`
+predicate, a second sort key, an unindexed column, a composite index, `DISTINCT`, a
+join or a grouped query falls back to the slice-27 top-N heap or the full sort, and
+those paths are unchanged (the grouped-path noise from slice 27 still stands). The
+scan reads the index's whole key list to place NULLs, so it is not a streaming
+merge and does not stop reading keys early.
+
 ## Reproducing
 
 - Bench scripts: `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
-  slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table); all import
+  slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table) and `/tmp/bench28.mjs`
+  (interleaved slice 28 table); all import
   `src/index.js` and take module paths as `argv[2]`/`argv[3]`.
 - Before worktrees: `git worktree add /tmp/pgmvcc-ae3b4df ae3b4df`,
   `git worktree add /tmp/pgmvcc-cbcf4a3 cbcf4a3` and
-  `git worktree add /tmp/pgmvcc-e260d59 e260d59`.
+  `git worktree add /tmp/pgmvcc-e260d59 e260d59` and
+  `git worktree add /tmp/pgmvcc-0d73eca 0d73eca`.
 - Node version: v24.22.3 (`node --version`); numbers vary ±10% run to run on this machine,
   which is why the deltas above are read as noise unless they are large and consistent.

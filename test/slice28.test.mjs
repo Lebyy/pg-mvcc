@@ -21,17 +21,19 @@ function seed(db) {
 
 const ids = (rows) => rows.map((r) => r.id);
 
-test('slice 28: explain() reports index-limit when ORDER BY on a single-column secondary index is bounded by LIMIT', () => {
+test('slice 28: explain() reports the ordered index path when ORDER BY on a single-column secondary index is bounded by LIMIT', () => {
   const db = Database.open(fresh('plan'));
-  seed(db);
+  seed(db); // id 4 has v = null: slice 30 moved the NULL-bearing index onto the cursor
   db.exec('CREATE INDEX ON t (v)');
-  // the ordered index scan replaces the heap read and the sort
+  // the ordered index scan replaces the heap read and the sort. slice 30:
+  // a NULL-bearing index now reports index-limit-stream-null (the cursor
+  // starts at the NULL end); the slice-28 whole-key-list walk is the guard.
   const r = db.explain('SELECT * FROM t ORDER BY v LIMIT 3');
-  assert.equal(r.order, 'index-limit');
+  assert.equal(r.order, 'index-limit-stream-null');
   assert.equal(r.plan, 'secondary-index');
   assert.equal(r.column, 'v');
   // DESC reads the same index the other way
-  assert.equal(db.explain('SELECT * FROM t ORDER BY v DESC LIMIT 3').order, 'index-limit');
+  assert.equal(db.explain('SELECT * FROM t ORDER BY v DESC LIMIT 3').order, 'index-limit-stream-null');
   // without LIMIT the index is not used to order: full sort
   assert.equal(db.explain('SELECT * FROM t ORDER BY v').order, 'sort');
   // a non-indexed sort key still uses the bounded heap
@@ -115,12 +117,12 @@ test('slice 28: index-ordered scan composes with a qualified ORDER BY, a project
   let db = Database.open(path);
   seed(db);
   db.exec('CREATE INDEX ON t (v)');
-  assert.equal(db.explain('SELECT id, v FROM t ORDER BY t.v LIMIT 2').order, 'index-limit');
+  assert.equal(db.explain('SELECT id, v FROM t ORDER BY t.v LIMIT 2').order, 'index-limit-stream-null');
   assert.deepEqual(ids(db.query('SELECT id, v FROM t ORDER BY t.v LIMIT 2')), [1, 3]);
   db.close();
   // reopen: the index is loaded from its page image, and the order still holds
   db = Database.open(path);
-  assert.equal(db.explain('SELECT * FROM t ORDER BY v LIMIT 2').order, 'index-limit');
+  assert.equal(db.explain('SELECT * FROM t ORDER BY v LIMIT 2').order, 'index-limit-stream-null');
   assert.deepEqual(ids(db.query('SELECT * FROM t ORDER BY v LIMIT 2')), [1, 3]);
   db.close();
 });

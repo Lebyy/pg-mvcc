@@ -209,17 +209,80 @@ slice-28 whole-key-list walk (`explain().order` = `'index-limit'`), and every
 out-of-shape `ORDER BY` keeps its previous path. It is still a sorted map, not
 a B-tree, and the cursor still materialises the collected rows.
 
+## Slice 30 — NULL placement inside the ordered cursor (NULL-bearing index, `ORDER BY <indexed> LIMIT n`)
+
+Before = `4a247dc` (slice 29: a NULL-bearing index falls back to the whole-key-list
+walk, `explain().order = 'index-limit'`, every key read). After = slice 30 (the
+cursor starts at the NULL end or the non-NULL end per the NULLS clause and stops
+at the LIMIT, `explain().order = 'index-limit-stream-null'`).
+
+Shape: `CREATE TABLE t (id INT PRIMARY KEY, v TEXT)` with `N` rows and
+`v = 'null'` for every 50th row (i.e. a real NULL key in the index, `N/50` rows
+share it, the other keys are unique strings); `CREATE INDEX ON t (v)`. 7-run
+interleaved median, one warm query per side; the data file is built ONCE per N
+and copied per side. Node v24.22.3, this Mac. **Primary metric = index keys
+touched** (`indexStats('t','v').keyReads` delta of one query); ms is secondary
+and noisy.
+
+| Clause | LIMIT | N | keys total | keys before | keys after | ms before | ms after |
+|---|---|---|---|---|---|---|---|
+| ASC NULLS FIRST | 10 | 1000 | 981 | 981 | 1 | 0.16 | 0.12 |
+| ASC NULLS FIRST | 100 | 1000 | 981 | 981 | 81 | 0.87 | 0.86 |
+| ASC NULLS FIRST | 10 | 10000 | 9801 | 9801 | 1 | 13.20 | 13.14 |
+| ASC NULLS FIRST | 100 | 10000 | 9801 | 9801 | 1 | 13.20 | 13.89 |
+| ASC NULLS FIRST | 10 | 100000 | 98001 | 98001 | 1 | 1309.61 | 1305.82 |
+| ASC NULLS FIRST | 100 | 100000 | 98001 | 98001 | 1 | 662.44 | 1296.13 |
+| ASC NULLS LAST | 10 | 1000 | 981 | 981 | 10 | 0.12 | 0.09 |
+| ASC NULLS LAST | 100 | 1000 | 981 | 981 | 100 | 0.59 | 0.67 |
+| ASC NULLS LAST | 10 | 10000 | 9801 | 9801 | 10 | 0.69 | 0.54 |
+| ASC NULLS LAST | 100 | 10000 | 9801 | 9801 | 100 | 3.66 | 5.97 |
+| ASC NULLS LAST | 10 | 100000 | 98001 | 98001 | 10 | 4.47 | 5.82 |
+| ASC NULLS LAST | 100 | 100000 | 98001 | 98001 | 100 | 36.57 | 71.43 |
+| DESC NULLS FIRST | 10 | 1000 | 981 | 981 | 1 | 0.13 | 0.11 |
+| DESC NULLS FIRST | 100 | 1000 | 981 | 981 | 81 | 0.86 | 0.57 |
+| DESC NULLS FIRST | 10 | 10000 | 9801 | 9801 | 1 | 6.86 | 13.65 |
+| DESC NULLS FIRST | 100 | 10000 | 9801 | 9801 | 1 | 6.49 | 13.80 |
+| DESC NULLS FIRST | 10 | 100000 | 98001 | 98001 | 1 | 657.92 | 1311.90 |
+| DESC NULLS FIRST | 100 | 100000 | 98001 | 98001 | 1 | 657.15 | 1290.26 |
+| DESC NULLS LAST | 10 | 1000 | 981 | 981 | 10 | 0.10 | 0.09 |
+| DESC NULLS LAST | 100 | 1000 | 981 | 981 | 100 | 0.82 | 0.81 |
+| DESC NULLS LAST | 10 | 10000 | 9801 | 9801 | 10 | 0.48 | 0.80 |
+| DESC NULLS LAST | 100 | 10000 | 9801 | 9801 | 100 | 3.92 | 6.42 |
+| DESC NULLS LAST | 10 | 100000 | 98001 | 98001 | 10 | 5.07 | 7.92 |
+| DESC NULLS LAST | 100 | 100000 | 98001 | 98001 | 100 | 40.12 | 77.98 |
+
+**Honest reading.** The key-read count drops for **every one of the four NULL
+clauses**, in both LIMIT sizes and at every N: e.g. `ASC NULLS LAST LIMIT 10`
+at N=100000 reads 10 keys instead of 98001; `ASC NULLS FIRST LIMIT 10` reads
+1 key (the shared NULL key alone fills the limit) instead of 98001. The
+**ms column is not a win** — it is the same or slower, because in this fixture
+`N/50` rows share the single NULL key, so every query that touches the NULL
+key filters a large tuple list for that one key and that work now dominates;
+the win is the key reads, which is the metric this slice claims. The key-read
+bench at N=100000 also shows the before side's whole-key-list walk (~98001
+keys) at 657–1310 ms, so the after side is not claiming a speedup there either.
+No blanket speedup claim: the win is **keys touched**, in all four clauses.
+
+Limits that remain: the cursor still requires the one slice-28 shape (single
+table, one `ORDER BY` item on a single-column secondary index, no `WHERE`,
+`GROUP BY`, `DISTINCT`, and a `LIMIT`), the NULL key is assumed to be the
+sorted map's last key (`nullIndex === keys.length - nullCount`; otherwise the
+slice-28 whole-key-list walk runs and says `'index-limit'`), the index is
+still a sorted map, not a B-tree, and the cursor still materialises the rows.
+
 ## Reproducing
 
 - Bench scripts: `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
   slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table) `/tmp/bench28.mjs`
   (interleaved slice 28 table) and `/tmp/bench29.mjs` (slice 29 key-read
   table); all import
-  `src/index.js` and take module paths as `argv[2]`/`argv[3]`.
+  `src/index.js` and take module paths as `argv[2]`/`argv[3]`; `/tmp/bench30.mjs`
+  is the slice-30 key-read table (before `4a247dc` vs after).
 - Before worktrees: `git worktree add /tmp/pgmvcc-ae3b4df ae3b4df`,
   `git worktree add /tmp/pgmvcc-cbcf4a3 cbcf4a3` and
   `git worktree add /tmp/pgmvcc-e260d59 e260d59` and
   `git worktree add /tmp/pgmvcc-0d73eca 0d73eca` and
-  `git worktree add /tmp/pgmvcc-e310c49 e310c49`.
+  `git worktree add /tmp/pgmvcc-e310c49 e310c49` and
+  `git worktree add /tmp/pgmvcc-4a247dc 4a247dc`.
 - Node version: v24.22.3 (`node --version`); numbers vary ±10% run to run on this machine,
   which is why the deltas above are read as noise unless they are large and consistent.

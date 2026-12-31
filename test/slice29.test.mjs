@@ -57,15 +57,16 @@ test('slice 29: a streaming ordered cursor stops at LIMIT and explain() reports 
   db.close();
 });
 
-test('slice 29: a NULL in the index forces the whole-key-list walk, reported as index-limit', () => {
+test('slice 29: a NULL in the index is handled, and slice 30 moves it from the whole-key-list walk onto the cursor', () => {
   const db = Database.open(fresh('nullguard'));
   seed(db); // id 4 has v = null
   db.exec('CREATE INDEX ON t (v)');
-  // NULLs last (the ASC default) could be needed, so no early stop: the
-  // slice-28 whole-key-list walk runs and says so
-  assert.equal(db.explain('SELECT * FROM t ORDER BY v LIMIT 3').order, 'index-limit');
-  assert.equal(db.explain('SELECT * FROM t ORDER BY v ASC NULLS LAST LIMIT 3').order, 'index-limit');
-  assert.equal(db.explain('SELECT * FROM t ORDER BY v DESC LIMIT 3').order, 'index-limit');
+  // slice 29 walked the whole key list here ('index-limit'); slice 30 starts
+  // the cursor at the NULL end, so the value is index-limit-stream-null. The
+  // results below are unchanged and still match the full sort sliced.
+  assert.equal(db.explain('SELECT * FROM t ORDER BY v LIMIT 3').order, 'index-limit-stream-null');
+  assert.equal(db.explain('SELECT * FROM t ORDER BY v ASC NULLS LAST LIMIT 3').order, 'index-limit-stream-null');
+  assert.equal(db.explain('SELECT * FROM t ORDER BY v DESC LIMIT 3').order, 'index-limit-stream-null');
   // the values still match the full sort sliced, NULLs in place
   const cases = [
     'SELECT * FROM t ORDER BY v LIMIT 3',

@@ -854,6 +854,8 @@ class KeyIndex {
     this.version = -1;
     this.keys = [];
     this.hasNull = false; // any NULL key? the streaming cursor's O(1) guard
+    this.nullCount = 0; // how many keys are NULL: the cursor starts at that end
+    this.nullIndex = -1; // position of the NULL key in the sorted keys, -1 if none
     this.keyReads = 0; // index key entries touched, for the slice-29 key-read bench
     this.byKey = new Map(); // Map key: scalar for a single column, JSON for composite
   }
@@ -865,15 +867,19 @@ class KeyIndex {
     this.byKey = new Map();
     this.keys = [];
     this.hasNull = false;
+    this.nullCount = 0;
     for (const t of this.tbl.tuples) {
       if (t.table !== this.tbl.name) continue;
       const k = this.composite ? this.keyCols.map((c) => t.values[c]) : t.values[this.keyCol];
       const mk = this._mapKey(k);
-      if (!this.byKey.has(mk)) { this.byKey.set(mk, []); this.keys.push(k); }
+      if (!this.byKey.has(mk)) {
+        this.byKey.set(mk, []); this.keys.push(k);
+        if (k === null || k === undefined) { this.hasNull = true; this.nullCount++; }
+      }
       this.byKey.get(mk).push(t);
-      if (k === null || k === undefined) this.hasNull = true;
     }
     this.keys.sort(compareKey);
+    this.nullIndex = this.keys.indexOf(null);
     this.version = this.tbl.version;
   }
 
@@ -907,13 +913,15 @@ class KeyIndex {
     this.byKey = new Map();
     this.keys = [];
     this.hasNull = false;
+    this.nullCount = 0;
     for (const e of entries) {
       const tuples = e.versions.map((v) => ({ table: this.tbl.name, xmin: v.xmin, xmax: v.xmax, values: v.values }));
       this.byKey.set(this._mapKey(e.key), tuples);
       this.keys.push(e.key);
-      if (e.key === null || e.key === undefined) this.hasNull = true;
+      if (e.key === null || e.key === undefined) { this.hasNull = true; this.nullCount++; }
     }
     this.keys.sort(compareKey);
+    this.nullIndex = this.keys.indexOf(null);
     this.version = this.tbl.version;
   }
 
@@ -1106,16 +1114,35 @@ class Snapshot {
   // never matter (no key to place), and the stop is exact for both
   // directions — no NULL placement to solve, the first `limit` keys are the
   // answer. Any NULL key falls back to the slice-28 whole-key-list walk.
-  _indexOrderedRowsStream(table, col, dir, limit) {
+  _indexOrderedRowsStream(table, col, dir, limit, nulls) {
     const tbl = this.db.tables.get(table);
     const pk = tbl.columns.findIndex((c) => c.pk);
     const idx = this.db._index(table, col);
     idx._sync();
     const asc = dir !== 'DESC';
+    // NULL placement (slice 30): the sorted map puts the NULL key first
+    // (compare(null, x) < 0), and compareItem's rule is NULLs last for ASC,
+    // first for DESC unless the clause says otherwise. So the cursor is:
+    //   NULLs first  → NULL key(s) first, then the non-NULL keys in dir
+    //   NULLs last   → the non-NULL keys in dir, then NULL key(s)
+    // It never walks past the key that fills the limit.
+    const nullsFirst = nulls ? nulls === 'FIRST' : !asc;
+    const n = idx.keys.length;
+    const m = n - idx.nullCount; // non-NULL keys: positions 0..m-1, NULL key(s) after
     const out = [];
-    for (let i = 0; i < idx.keys.length && out.length < limit; i++) {
+    for (let i = 0; i < n && out.length < limit; i++) {
       idx.keyReads++;
-      const k = asc ? idx.keys[i] : idx.keys[idx.keys.length - 1 - i];
+      // the sorted map puts NULL key(s) after the non-NULL keys (compare
+      // stringifies null to 'null'), so the non-NULL run is [0, m) and the
+      // NULL key sits at m..n-1. NULLs first starts at the NULL run; NULLs
+      // last walks the non-NULL run in the sort direction, then NULL.
+      let pos;
+      if (nullsFirst) {
+        pos = i < idx.nullCount ? m + i : (asc ? i - idx.nullCount : m - 1 - (i - idx.nullCount));
+      } else {
+        pos = i < m ? (asc ? i : m - 1 - i) : m + (i - m);
+      }
+      const k = idx.keys[pos];
       const tuples = idx.byKey.get(idx._mapKey(k)) || [];
       const visible = [];
       for (const t of tuples) {
@@ -1141,7 +1168,15 @@ class Snapshot {
     // no NULL key in the index: the streaming cursor stops at `limit` in
     // both directions. The guard is O(1) (KeyIndex.hasNull) — the keys
     // array is never scanned to check it.
-    if (!idx.hasNull) return this._indexOrderedRowsStream(table, col, dir, limit);
+    // slice 30: the cursor handles a NULL key too — it starts at the NULL
+    // end when the clause wants NULLs first and at the non-NULL end when it
+    // wants them last, so it still stops at `limit`. The slice-28 whole-key
+    // walk remains for the one case the cursor cannot start from: a NULL key
+    // that is not the sorted map's last key (nullIndex is not n - nullCount).
+    // Both guards are O(1).
+    if (!idx.hasNull || idx.nullIndex === idx.keys.length - idx.nullCount) {
+      return this._indexOrderedRowsStream(table, col, dir, limit, nulls);
+    }
     // the moment a NULL placement could be needed, walk the whole key list
     // (slice 28): NULLs are placed per the clause or the ASC/DESC default
     const nonNull = idx.keys.filter((k) => k !== null && k !== undefined);
@@ -2370,7 +2405,10 @@ export class Database {
     if (idxOrder) {
       const idx = this._index(st.table, idxOrder.col);
       idx._sync();
-      orderPath = idx.hasNull ? 'index-limit' : 'index-limit-stream';
+      // slice 30: a NULL-bearing index streams too — the cursor starts at
+      // the NULL end (or the non-NULL end) per the NULLS clause, so the
+      // NULL ordering genuinely differs and gets its own explain value
+      orderPath = idx.hasNull ? 'index-limit-stream-null' : 'index-limit-stream';
     }
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
     const joinSteps = st.join ? joinPlanOf(st) : null;

@@ -101,6 +101,62 @@ function joinPlanOf(st) {
   return joins.map((j, i) => (i === 0 && j.kind !== 'cross' && j.on ? 'hash' : 'nested-loop'));
 }
 
+// Bounded top-N: keep only the best `k` rows under `cmp` (negative = a comes
+// first), then return them in that order. A binary max-heap of size k holds
+// the k best seen so far, so memory is O(k) and the work is O(n log k)
+// instead of a full sort of every row. The result is exactly the prefix the
+// full sort would produce, ties included, because the comparator is the same
+// one the full sort uses and equal rows are interchangeable.
+function topN(rows, k, cmp) {
+  if (k <= 0) return [];
+  // keep each row's input position so equal rows keep the input order, which
+  // is exactly what the stable full sort does
+  const heap = [];
+  const before = (x, y) => {
+    const c = cmp(x.row, y.row);
+    return c !== 0 ? c : x.i - y.i;
+  };
+  const up = (i) => {
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (before(heap[i], heap[p]) <= 0) break;
+      const t = heap[p]; heap[p] = heap[i]; heap[i] = t;
+      i = p;
+    }
+  };
+  const down = (i) => {
+    for (;;) {
+      const l = i * 2 + 1;
+      const r = l + 1;
+      let m = i;
+      if (l < heap.length && before(heap[l], heap[m]) > 0) m = l;
+      if (r < heap.length && before(heap[r], heap[m]) > 0) m = r;
+      if (m === i) break;
+      const t = heap[m]; heap[m] = heap[i]; heap[i] = t;
+      i = m;
+    }
+  };
+  for (let i = 0; i < rows.length; i++) {
+    const e = { row: rows[i], i };
+    if (heap.length < k) {
+      heap.push(e);
+      up(heap.length - 1);
+    } else if (before(e, heap[0]) < 0) {
+      heap[0] = e;
+      down(0);
+    }
+  }
+  heap.sort(before);
+  return heap.map((e) => e.row);
+}
+
+// Does this ORDER BY need the full sort before LIMIT? DISTINCT (plain or ON)
+// dedupes the sorted rows, so it can drop rows the prefix would have kept;
+// without DISTINCT the LIMIT is a pure prefix and a bounded heap is exact.
+function usesTopN(st) {
+  return st.order && st.limit !== null && !st.distinct;
+}
+
 // The output key that carries a DISTINCT ON column: the projection's output
 // name when the column was projected, otherwise the column name itself.
 function distinctKeyOf(row, col, st) {
@@ -1039,8 +1095,10 @@ class Snapshot {
     const rows = this._rows(st.table, st.where);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
     if (grouped) return this._groupedQuery(tbl, rows, st);
-    // plain SELECT: sort every surviving row, then limit. The index (if any)
-    // only narrowed which rows were read; the ordering is an in-memory sort.
+    // plain SELECT: sort every surviving row, then limit — unless a LIMIT
+    // bounds an ORDER BY with no DISTINCT, in which case a top-N heap keeps
+    // only the best `limit` rows and the full sort is skipped. The index (if
+    // any) only narrowed which rows were read; ordering is still in memory.
     let out = rows;
     if (st.order) {
       for (const o of st.order) {
@@ -1048,15 +1106,23 @@ class Snapshot {
         if (tbl.columns.findIndex((c) => c.name === o.col) < 0) throw new Error(`no such column: ${o.col}`);
       }
       const pk = tbl.columns.findIndex((c) => c.pk);
-      out = [...rows].sort((a, b) => {
-        for (const o of st.order) {
-          const ci = tbl.columns.findIndex((c) => c.name === o.col);
-          const c = compareItem(a.values[ci], b.values[ci], o.dir, o.nulls);
+      // resolve each ORDER BY column once, not on every comparison: the
+      // comparator runs O(n log k) times with a heap and O(n log n) with the
+      // full sort, and a findIndex per item per comparison dominated both
+      const ords = st.order.map((o) => ({
+        ci: tbl.columns.findIndex((c) => c.name === o.col),
+        dir: o.dir,
+        nulls: o.nulls,
+      }));
+      const cmp = (a, b) => {
+        for (const o of ords) {
+          const c = compareItem(a.values[o.ci], b.values[o.ci], o.dir, o.nulls);
           if (c !== 0) return c;
         }
         // ties break on the primary key ascending
         return pk >= 0 ? compare(a.values[pk], b.values[pk]) : 0;
-      });
+      };
+      out = usesTopN(st) ? topN(rows, st.limit, cmp) : [...rows].sort(cmp);
     }
     // DISTINCT projects the selected columns (so the distinct tuple is the
     // selected tuple); a plain SELECT keeps its all-columns row shape.
@@ -1305,13 +1371,14 @@ class Snapshot {
         const t = j[o.side.qual];
         return t ? t.values[o.idx] : null;
       };
-      sorted = [...joined].sort((x, y) => {
+      const cmp = (x, y) => {
         for (const o of orders) {
           const c = compareItem(val(x, o), val(y, o), o.dir, o.nulls);
           if (c !== 0) return c;
         }
         return 0;
-      });
+      };
+      sorted = usesTopN(st) ? topN(joined, st.limit, cmp) : [...joined].sort(cmp);
     }
     // project last: a NULL-filled side contributes NULL for every column
     let out = sorted.map((j) => {
@@ -1439,13 +1506,14 @@ class Snapshot {
         if (projected.length) throw new Error(`no such column: ${o.col}`);
         return { key: o.col, dir: o.dir, nulls: o.nulls };
       });
-      out = [...projected].sort((a, b) => {
+      const cmp = (a, b) => {
         for (const k of keys) {
           const c = compareItem(a[k.key], b[k.key], k.dir, k.nulls);
           if (c !== 0) return c;
         }
         return 0;
-      });
+      };
+      out = usesTopN(st) ? topN(projected, st.limit, cmp) : [...projected].sort(cmp);
     }
     if (st.distinct) out = applyDistinct(out, st);
     if (st.limit !== null) out = out.slice(0, st.limit);
@@ -1568,13 +1636,14 @@ class Snapshot {
           throw new Error(`no such column: ${o.col}`);
         }
       }
-      out = [...projected].sort((a, b) => {
+      const cmp = (a, b) => {
         for (const o of st.order) {
           const c = compareItem(a[o.col], b[o.col], o.dir, o.nulls);
           if (c !== 0) return c;
         }
         return 0;
-      });
+      };
+      out = usesTopN(st) ? topN(projected, st.limit, cmp) : [...projected].sort(cmp);
     }
     if (st.distinct) out = applyDistinct(out, st);
     if (st.limit !== null) out = out.slice(0, st.limit);
@@ -2188,7 +2257,7 @@ export class Database {
     return {
       plan: plan.plan,
       column: plan.column,
-      order: st.order ? 'sort' : null,
+      order: usesTopN(st) ? 'top-n' : (st.order ? 'sort' : null),
       join: joinSteps ? joinSteps[0] : null,
       joinKind: st.join ? st.join.kind : null,
       joinSteps,

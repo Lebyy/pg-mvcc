@@ -1,4 +1,4 @@
-# Measured join performance
+# Measured performance
 
 Every number here was measured on this Mac (Node **v24.22.3**, arm64, macOS 27.2.1) with the
 scripts described under *Method*, and is pasted as measured — including the results that are
@@ -86,11 +86,57 @@ either (the earlier `+2%..+8%` numbers are noise-level), so slice 26 removes the
 a default and keeps it observable as `explain().buildSide` / `explain().builtSide`. Deleting
 measured-slower code is the slice.
 
+
+## Slice 27 — top-N heap vs full sort (`ORDER BY ... LIMIT`)
+
+Interleaved harness (`before`/`after` alternating within the same trial, 7 runs, median,
+one warm query per side), `before` = `e260d59` (slice 26, full in-memory sort then
+`LIMIT`), `after` = working tree (bounded binary max-heap of size `limit`, no full sort).
+Shape: one table `t (id INT PRIMARY KEY, g INT, n INT, v TEXT)` with `N` rows,
+`g = i % 100`, `n = (i * 7919) % 100000`, `v = 'v' || (i % 1000)`; the join case uses
+`t a JOIN t b ON a.g = b.g` at `N=1000`; the grouped case groups `g` (`100` groups).
+
+| Query | N | Rows | Before (ms) | After (ms) | Delta |
+|---|---|---|---|---|---|
+| `ORDER BY n LIMIT 10` | 200 | 10 | 0.85 | 0.79 | −7% |
+| | 1000 | 10 | 5.95 | 6.18 | +4% |
+| | 2000 | 10 | 23.71 | 23.19 | −2% |
+| | 4000 | 10 | 96.41 | 92.74 | −4% |
+| `ORDER BY v LIMIT 10` | 200 | 10 | 0.67 | 0.67 | 0% |
+| | 1000 | 10 | 5.94 | 5.97 | 0% |
+| | 2000 | 10 | 24.81 | 24.08 | −3% |
+| | 4000 | 10 | 94.00 | 93.09 | −1% |
+| `ORDER BY n DESC LIMIT 10` | 200 | 10 | 0.37 | 0.22 | −41% |
+| | 1000 | 10 | 2.65 | 2.04 | −23% |
+| | 2000 | 10 | 7.52 | 7.35 | −2% |
+| | 4000 | 10 | 29.86 | 28.89 | −3% |
+| `ORDER BY g, n LIMIT 10` | 200 | 10 | 0.07 | 0.06 | −8% |
+| | 1000 | 10 | 1.80 | 1.74 | −3% |
+| | 2000 | 10 | 7.61 | 7.22 | −5% |
+| | 4000 | 10 | 29.87 | 29.39 | −2% |
+| `GROUP BY g ORDER BY c DESC LIMIT 5` | 200 | 5 | 0.53 | 0.55 | +5% |
+| | 1000 | 5 | 2.76 | 2.78 | +1% |
+| | 2000 | 5 | 7.39 | 7.55 | +2% |
+| | 4000 | 5 | 30.32 | 28.79 | −5% |
+| `a JOIN b ON a.g = b.g ORDER BY a.n LIMIT 10` | 1000 | 10 | 5.13 | 4.68 | −9% |
+
+**Honest reading: a modest, consistent win on the plain and joined sort paths, noise on the
+grouped path — not a blanket speedup.** The bounded heap skips the full sort, but the
+dominant cost at these sizes is reading rows out of the heap and building row objects, so
+the saving is single-digit percent except where the comparator was hot; `ORDER BY v` (text
+comparison) and the grouped path are within noise (`−3%..+5%`). The previous run of the
+same harness, before the single-table comparator hoisted its `columns.findIndex` out of the
+loop, was noisier and had `ORDER BY v N=4000` at `+6%`; that hoist is part of this slice
+and helps both the heap and the full sort. No index-ordered merge: every surviving row is
+still read and compared once (`O(n log k)`).
+
 ## Reproducing
 
-- Bench script: `/tmp/bench25b.mjs` (slice 25 table) and `/tmp/bench26.mjs` (interleaved
-  slice 26 table); both import `src/index.js` and take the module path as `argv[2]`.
-- Before worktrees: `git worktree add /tmp/pgmvcc-ae3b4df ae3b4df` and
-  `git worktree add /tmp/pgmvcc-cbcf4a3 cbcf4a3`.
+- Bench scripts: `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
+  slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table); all import
+  `src/index.js` and take module paths as `argv[2]`/`argv[3]`.
+- Before worktrees: `git worktree add /tmp/pgmvcc-ae3b4df ae3b4df`,
+  `git worktree add /tmp/pgmvcc-cbcf4a3 cbcf4a3` and
+  `git worktree add /tmp/pgmvcc-e260d59 e260d59`.
 - Node version: v24.22.3 (`node --version`); numbers vary ±10% run to run on this machine,
   which is why the deltas above are read as noise unless they are large and consistent.

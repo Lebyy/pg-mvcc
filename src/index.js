@@ -256,16 +256,131 @@ function parseProjection(item) {
   throw new Error(`unsupported SQL: ${item}`);
 }
 
-// Parse HAVING into OR-groups of AND-predicates: AND binds tighter than OR,
-// so `a OR b AND c` is `a OR (b AND c)`. The executor matches a group when
-// any one OR-group has all of its predicates true.
-function parseHaving(str) {
-  const groups = splitOrTopLevel(str).map((part) => splitAndTopLevel(part).map(parseHavingPred));
-  if (!groups.length || groups.some((g) => !g.length)) {
-    throw new Error('HAVING needs an aggregate comparison, or an aggregate alias from the select list');
+// Resolve every aggregate alias in a HAVING tree against the select list
+// (a plain column alias is not an aggregate), then evaluate the tree for one
+// group. `agg(fn, col)` returns the aggregate value over the group's rows.
+function resolveHaving(node, resolveAlias) {
+  if (node.t === 'and' || node.t === 'or') {
+    resolveHaving(node.l, resolveAlias);
+    resolveHaving(node.r, resolveAlias);
+  } else if (node.t === 'not') {
+    resolveHaving(node.x, resolveAlias);
+  } else if (node.alias) {
+    resolveAlias(node);
   }
-  return groups;
+  return node;
 }
+function evalHaving(node, agg) {
+  if (node.t === 'and') return evalHaving(node.l, agg) && evalHaving(node.r, agg);
+  if (node.t === 'or') return evalHaving(node.l, agg) || evalHaving(node.r, agg);
+  if (node.t === 'not') return !evalHaving(node.x, agg);
+  return matchPredicate(agg(node.fn, node.col), node);
+}
+
+// Parse HAVING into a boolean tree: AND binds tighter than OR, parentheses
+// override precedence, and NOT negates one predicate or one group. A leaf is
+// still one aggregate (or aggregate alias) compared with one literal.
+function parseHaving(str) {
+  const toks = tokenizeHaving(str);
+  let pos = 0;
+  const peek = () => toks[pos];
+  const take = () => toks[pos++];
+  function parseOr() {
+    let node = parseAnd();
+    while (peek() && peek().t === 'or') { take(); node = { t: 'or', l: node, r: parseAnd() }; }
+    return node;
+  }
+  function parseAnd() {
+    let node = parseNot();
+    while (peek() && peek().t === 'and') { take(); node = { t: 'and', l: node, r: parseNot() }; }
+    return node;
+  }
+  function parseNot() {
+    if (peek() && peek().t === 'not') { take(); return { t: 'not', x: parseNot() }; }
+    return parsePrimary();
+  }
+  function parsePrimary() {
+    const t = peek();
+    if (!t) throw new Error('HAVING needs an aggregate comparison, or an aggregate alias from the select list');
+    if (t.t === '(') {
+      take();
+      const node = parseOr();
+      if (!peek() || peek().t !== ')') throw new Error('HAVING has unbalanced parentheses');
+      take();
+      return node;
+    }
+    // a predicate runs until AND, OR or a closing paren
+    take();
+    if (t.t !== 'pred') throw new Error(`HAVING needs an aggregate comparison, or an aggregate alias from the select list: ${t.text}`);
+    return parseHavingPred(t.text);
+  }
+  const node = parseOr();
+  if (pos !== toks.length) {
+    if (toks[pos].t === ')') throw new Error('HAVING has unbalanced parentheses');
+    throw new Error(`HAVING needs an aggregate comparison, or an aggregate alias from the select list: ${toks[pos].text}`);
+  }
+  return node;
+}
+
+// Split a HAVING expression into tokens: parens, AND, OR, NOT and predicate
+// text. Keywords are only recognised outside quotes and at paren depth 0.
+function tokenizeHaving(str) {
+  const toks = [];
+  let buf = '';
+  let depth = 0;
+  let fnDepth = 0;
+  const flush = () => { if (buf.trim()) { toks.push({ t: 'pred', text: buf.trim() }); buf = ''; } };
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < str.length) {
+        if (str[j] === "'" && str[j + 1] === "'") { j += 2; continue; }
+        if (str[j] === "'") break;
+        j++;
+      }
+      buf += str.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    if (ch === '(') {
+      // a function call's paren stays inside the predicate: COUNT(*) / SUM(x)
+      if (/\b(COUNT|SUM|MIN|MAX|AVG)\s*$/i.test(buf)) { buf += ch; fnDepth++; continue; }
+      flush();
+      toks.push({ t: '(' });
+      depth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (fnDepth > 0) { buf += ch; fnDepth--; continue; }
+      if (depth === 0) throw new Error('HAVING has unbalanced parentheses');
+      flush();
+      toks.push({ t: ')' });
+      depth--;
+      continue;
+    }
+    if (fnDepth === 0 && /\s/.test(ch)) {
+      const tail = str.slice(i);
+      const m = /^\s+(AND|OR|NOT)\b/i.exec(tail);
+      if (m) { flush(); toks.push({ t: m[1].toLowerCase() }); i += m[0].length - 1; continue; }
+    }
+    // a keyword at the start of the expression or right after a group paren
+    if (fnDepth === 0 && !buf.trim() && /^(AND|OR|NOT)\b/i.test(str.slice(i))) {
+      const m = /^(AND|OR|NOT)\b/i.exec(str.slice(i));
+      toks.push({ t: m[1].toLowerCase() });
+      i += m[0].length - 1;
+      continue;
+    }
+    buf += ch;
+  }
+  if (depth !== 0) throw new Error('HAVING has unbalanced parentheses');
+  flush();
+  return toks;
+}
+
+// A group inside HAVING is written with parentheses, so a bare function
+// call's parens must not be mistaken for grouping: the tokenizer keeps them
+// in the predicate text (COUNT(*) stays one token).
 
 // One HAVING predicate: an aggregate compared with a literal, or an
 // aggregate alias from the select list.
@@ -1130,22 +1245,22 @@ class Snapshot {
     // HAVING: an aggregate over the group, or an aggregate alias from the
     // select list; a plain column alias is not an aggregate
     if (st.having) {
-      for (const orGroup of st.having) {
-        for (const h of orGroup) {
-          if (h.fn) {
-            if (h.col !== null) ref(h.col);
-          } else {
-            const p = (st.projections || []).find((x) => x.out === h.alias);
-            if (!p || p.kind !== 'agg') {
-              throw new Error(`HAVING needs an aggregate comparison, or an aggregate alias from the select list: ${h.alias}`);
-            }
-            h.fn = p.fn;
-            h.col = p.col;
-          }
+      resolveHaving(st.having, (h) => {
+        const p = (st.projections || []).find((x) => x.out === h.alias);
+        if (!p || p.kind !== 'agg') {
+          throw new Error(`HAVING needs an aggregate comparison, or an aggregate alias from the select list: ${h.alias}`);
         }
-      }
-      list = list.filter((grp) => st.having.some((and) => and.every((h) =>
-        matchPredicate(this._aggJoined(grp.rows, h.fn, h.col, ref), h))));
+        h.fn = p.fn;
+        h.col = p.col;
+      });
+      // an aggregate column must exist on the table
+      const check = (n) => {
+        if (n.t === 'and' || n.t === 'or') { check(n.l); check(n.r); }
+        else if (n.t === 'not') check(n.x);
+        else if (n.col !== null) ref(n.col);
+      };
+      check(st.having);
+      list = list.filter((grp) => evalHaving(st.having, (fn, col) => this._aggJoined(grp.rows, fn, col, ref)));
     }
     const projected = list.map((grp) => {
       const row = {};
@@ -1274,23 +1389,21 @@ class Snapshot {
       return 0;
     });
     if (st.having) {
-      // st.having is an OR-list of AND-lists: resolve each predicate once,
-      // then a group passes when any OR-group has all its predicates true
-      for (const orGroup of st.having) {
-        for (const h of orGroup) {
-          if (h.fn) {
-            if (h.col !== null && tbl.columns.findIndex((c) => c.name === h.col) < 0) throw new Error(`no such column: ${h.col}`);
-          } else {
-            // an aggregate alias from the select list, else a bare column error
-            const p = (st.projections || []).find((x) => x.out === h.alias);
-            if (!p || p.kind !== 'agg') throw new Error(`HAVING needs an aggregate comparison: ${h.alias}`);
-            h.fn = p.fn;
-            h.col = p.col;
-          }
-        }
-      }
-      list = list.filter((grp) => st.having.some((and) => and.every((h) =>
-        matchPredicate(this._aggValue(tbl, grp.rows, h.fn, h.col), h))));
+      // resolve every aggregate alias once, then evaluate the boolean tree
+      // for each group: AND/OR/NOT with parentheses already parsed
+      resolveHaving(st.having, (h) => {
+        const p = (st.projections || []).find((x) => x.out === h.alias);
+        if (!p || p.kind !== 'agg') throw new Error(`HAVING needs an aggregate comparison: ${h.alias}`);
+        h.fn = p.fn;
+        h.col = p.col;
+      });
+      const check = (n) => {
+        if (n.t === 'and' || n.t === 'or') { check(n.l); check(n.r); }
+        else if (n.t === 'not') check(n.x);
+        else if (n.col !== null && tbl.columns.findIndex((c) => c.name === n.col) < 0) throw new Error(`no such column: ${n.col}`);
+      };
+      check(st.having);
+      list = list.filter((grp) => evalHaving(st.having, (fn, col) => this._aggValue(tbl, grp.rows, fn, col)));
     }
     const projected = list.map((grp) => {
       const row = {};

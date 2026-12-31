@@ -150,9 +150,9 @@ test('slice 19: DISTINCT keeps every prior named rejection and adds its own', ()
     /UPPER requires TEXT values: id/);
   assert.throws(() => db.query("SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING dept = 'eng'"),
     /HAVING needs an aggregate comparison/);
-  assert.throws(() => db.query("SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING (COUNT(*) > 1)"),
+  assert.throws(() => db.query("SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING (COUNT(*) > 1 AND MAX(salary) > 100) OR dept = 'eng'"),
     /HAVING needs an aggregate comparison/);
-  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING NOT COUNT(*) > 1'),
+  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING NOT (COUNT(*) > 1 OR dept = \'eng\')'),
     /HAVING needs an aggregate comparison/);
   assert.throws(() => db.query('SELECT name FROM emp ORDER BY name NULLS MIDDLE'),
     /ORDER BY NULLS FIRST\/LAST is not supported/);

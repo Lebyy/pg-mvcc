@@ -253,9 +253,9 @@ test('slice 20: CROSS, 3-way, USING and the rest of the out-set stay named', () 
   assert.throws(() => db.query('SELECT COUNT(DISTINCT dept_id) AS n FROM emp'), /COUNT\(DISTINCT \.\.\.\) is not supported/);
   assert.throws(() => db.query('SELECT name, COUNT(*) OVER () AS n FROM emp'), /window functions are not supported/);
   assert.throws(() => db.query('SELECT * FROM emp GROUP BY dept_id'), /SELECT \* with GROUP BY is not supported/);
-  assert.throws(() => db.query('SELECT dept_id, COUNT(*) AS n FROM emp GROUP BY dept_id HAVING (COUNT(*) > 1)'),
+  assert.throws(() => db.query('SELECT dept_id, COUNT(*) AS n FROM emp GROUP BY dept_id HAVING (COUNT(*) > 1 AND MAX(salary) > 100) OR dept_id = 1'),
     /HAVING needs an aggregate comparison/);
-  assert.throws(() => db.query('SELECT dept_id, COUNT(*) AS n FROM emp GROUP BY dept_id HAVING NOT COUNT(*) > 1'),
+  assert.throws(() => db.query('SELECT dept_id, COUNT(*) AS n FROM emp GROUP BY dept_id HAVING NOT (COUNT(*) > 1 OR dept_id = 1)'),
     /HAVING needs an aggregate comparison/);
   // prior named rejections that must not have moved
   assert.throws(() => db.query('SELECT z.name FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id'),

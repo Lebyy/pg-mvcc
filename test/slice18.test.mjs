@@ -150,10 +150,11 @@ test('slice 18: the older named rejections stay named', () => {
     /HAVING needs an aggregate comparison/);
   assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING COUNT(*) > 1 OR dept = \'eng\''),
     /HAVING needs an aggregate comparison/);
-  // HAVING still has no parentheses and no NOT
-  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING (COUNT(*) > 1)'),
+  // parentheses and NOT became features in slice 22; what stays out is an
+  // aggregate-to-aggregate comparison and a non-aggregate branch
+  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING (COUNT(*) > 1 AND MAX(salary) > 100) OR dept = \'eng\''),
     /HAVING needs an aggregate comparison/);
-  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING NOT COUNT(*) > 1'),
+  assert.throws(() => db.query('SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept HAVING NOT (COUNT(*) > 1 OR dept = \'eng\')'),
     /HAVING needs an aggregate comparison/);
   // an unknown NULLS direction and a stray ORDER BY item stay named
   assert.throws(() => db.query('SELECT name FROM emp ORDER BY name NULLS MIDDLE'),

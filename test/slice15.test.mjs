@@ -187,7 +187,7 @@ test('slice 15: explain reports the group and join kind, and grouped joins respe
   seed(db);
   const e = db.explain('SELECT d.name AS team, COUNT(*) AS n FROM emp e JOIN dept d ON e.dept_id = d.id WHERE e.id = 1 GROUP BY d.name ORDER BY n');
   assert.equal(e.plan, 'index');
-  assert.equal(e.join, 'nested-loop');
+  assert.equal(e.join, 'hash');
   assert.equal(e.joinKind, 'inner');
   assert.equal(e.order, 'sort');
   assert.equal(e.group, 'hash');

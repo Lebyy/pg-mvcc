@@ -197,11 +197,11 @@ test('slice 14: explain names the join kind, and a LEFT JOIN respects snapshot v
   seed(db);
   const left = db.explain('SELECT * FROM emp e LEFT JOIN dept d ON e.dept_id = d.id WHERE e.id = 1');
   assert.equal(left.plan, 'index');
-  assert.equal(left.join, 'nested-loop');
+  assert.equal(left.join, 'hash');
   assert.equal(left.joinKind, 'left');
   const inner = db.explain('SELECT * FROM emp e JOIN dept d ON e.dept_id = d.id WHERE d.id = 1');
   assert.equal(inner.plan, 'seq');
-  assert.equal(inner.join, 'nested-loop');
+  assert.equal(inner.join, 'hash');
   assert.equal(inner.joinKind, 'inner');
   assert.equal(db.explain('SELECT * FROM emp e LEFT JOIN dept d ON e.dept_id = d.id ORDER BY e.salary').order, 'sort');
   // snapshot visibility: an old snapshot sees the pre-update left join, the new one sees the change

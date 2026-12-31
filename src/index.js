@@ -91,6 +91,16 @@ function compareKey(a, b) {
   return a.length - b.length;
 }
 
+// Which algorithm each join step uses. Only the first step is a hash join,
+// and only when its ON is a single equality: the right side is hashed and
+// probed with the left rows. A CROSS first step has no key, and every later
+// step stays the nested loop. explain() and the executor both read this, so
+// the reported plan cannot drift from the code.
+function joinPlanOf(st) {
+  const joins = st.joins && st.joins.length ? st.joins : (st.join ? [st.join] : []);
+  return joins.map((j, i) => (i === 0 && j.kind !== 'cross' && j.on ? 'hash' : 'nested-loop'));
+}
+
 // The output key that carries a DISTINCT ON column: the projection's output
 // name when the column was projected, otherwise the column name itself.
 function distinctKeyOf(row, col, st) {
@@ -1073,9 +1083,12 @@ class Snapshot {
   // There is no hash join, no join ordering and no index-driven join: the
   // only index use is the ordinary access path for each side's own WHERE.
   _joinedQuery(tbl, st) {
-    // A chain is one to three tables. The first pair is joined (nested loop),
-    // then each later table is joined to that accumulated result: left-deep,
-    // fully materialised, no hash join, no index-driven join, no reordering.
+    // A chain is one to three tables. The first pair is joined, then each
+    // later table is joined to that accumulated result: left-deep, fully
+    // materialised, no index-driven join, no reordering. A step whose ON is
+    // a single equality builds a hash table on the right side and probes it
+    // with the accumulated rows; a CROSS step has no key and stays the
+    // nested loop. The hash table is entirely in memory (no spill, no bound).
     const joins = st.joins && st.joins.length ? st.joins : (st.join ? [st.join] : []);
     const sides = [{ qual: st.alias || st.table, tbl, alias: st.alias || st.table, table: st.table, kind: null, on: null }];
     for (const j of joins) {
@@ -1158,35 +1171,83 @@ class Snapshot {
       }
       const { earlier, added } = keys[i];
       const keyVal = (row) => (row[earlier.side.qual] ? row[earlier.side.qual].values[earlier.idx] : null);
-      for (const row of joined) {
-        const lv = keyVal(row);
-        let matched = false;
-        for (const rt of rows) {
-          const rv = rt.values[added.idx];
-          // an equality with NULL is unknown, so a NULL key never matches
-          if (lv === null || rv === null || lv === undefined || rv === undefined) continue;
-          if (compare(lv, rv) !== 0) continue;
-          matched = true;
-          next.push({ ...row, [side.qual]: rt });
+      if (i === 1) {
+        // hash join on the first step only: build a table on the right side
+        // keyed by the ON equality column, then probe once per accumulated
+        // row. The key is normalised with String() to match compare()'s
+        // cross-type equality; NULL keys are skipped on both sides because
+        // NULL = anything is unknown. Buckets keep the right side's scan
+        // order, so output order is unchanged. The table is fully
+        // materialised in memory — no spill, no memory bound.
+        const table = new Map();
+        for (let r = 0; r < rows.length; r++) {
+          const rv = rows[r].values[added.idx];
+          if (rv === null || rv === undefined) continue;
+          const k = String(rv);
+          const bucket = table.get(k);
+          if (bucket) bucket.push(r); else table.set(k, [r]);
         }
-        // LEFT / FULL: an unmatched accumulated row is kept once, with every
-        // new column NULL — the NULL-fill covers the new side only
-        if (!matched && (side.kind === 'left' || side.kind === 'full')) next.push({ ...row, [side.qual]: null });
-      }
-      // RIGHT / FULL: a new-side row that matched no accumulated row is kept
-      // once, with every earlier column NULL — the exact mirror of the LEFT fill
-      if (side.kind === 'right' || side.kind === 'full') {
-        for (const rt of rows) {
-          const rv = rt.values[added.idx];
-          const matched = joined.some((row) => {
-            const lv = keyVal(row);
-            return !(lv === null || rv === null || lv === undefined || rv === undefined) && compare(lv, rv) === 0;
-          });
-          if (!matched) {
+        const matchedRight = new Set();
+        for (const row of joined) {
+          const lv = keyVal(row);
+          // an equality with NULL is unknown, so a NULL key never matches
+          const bucket = lv === null || lv === undefined ? null : table.get(String(lv));
+          if (bucket) {
+            for (const r of bucket) {
+              matchedRight.add(r);
+              next.push({ ...row, [side.qual]: rows[r] });
+            }
+          } else if (side.kind === 'left' || side.kind === 'full') {
+            // LEFT / FULL: an unmatched accumulated row is kept once, with
+            // every new column NULL — the NULL-fill covers the new side only
+            next.push({ ...row, [side.qual]: null });
+          }
+        }
+        // RIGHT / FULL: a new-side row that matched no accumulated row is
+        // kept once, with every earlier column NULL — the exact mirror of
+        // the LEFT fill, and the matched set keeps this pass linear too
+        if (side.kind === 'right' || side.kind === 'full') {
+          for (let r = 0; r < rows.length; r++) {
+            if (matchedRight.has(r)) continue;
             const m = {};
             for (const s2 of sides) m[s2.qual] = null;
-            m[side.qual] = rt;
+            m[side.qual] = rows[r];
             next.push(m);
+          }
+        }
+      } else {
+        // later steps stay the nested loop: the accumulated rows are the
+        // outer loop and the new table is the inner loop
+        for (const row of joined) {
+          const lv = keyVal(row);
+          let matched = false;
+          for (const rt of rows) {
+            const rv = rt.values[added.idx];
+            // an equality with NULL is unknown, so a NULL key never matches
+            if (lv === null || rv === null || lv === undefined || rv === undefined) continue;
+            if (compare(lv, rv) !== 0) continue;
+            matched = true;
+            next.push({ ...row, [side.qual]: rt });
+          }
+          // LEFT / FULL: an unmatched accumulated row is kept once, with every
+          // new column NULL — the NULL-fill covers the new side only
+          if (!matched && (side.kind === 'left' || side.kind === 'full')) next.push({ ...row, [side.qual]: null });
+        }
+        // RIGHT / FULL: a new-side row that matched no accumulated row is kept
+        // once, with every earlier column NULL — the exact mirror of the LEFT fill
+        if (side.kind === 'right' || side.kind === 'full') {
+          for (const rt of rows) {
+            const rv = rt.values[added.idx];
+            const matched = joined.some((row) => {
+              const lv = keyVal(row);
+              return !(lv === null || rv === null || lv === undefined || rv === undefined) && compare(lv, rv) === 0;
+            });
+            if (!matched) {
+              const m = {};
+              for (const s2 of sides) m[s2.qual] = null;
+              m[side.qual] = rt;
+              next.push(m);
+            }
           }
         }
       }
@@ -2116,7 +2177,16 @@ export class Database {
     }
     const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, where && where.length ? where : null);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
-    return { plan: plan.plan, column: plan.column, order: st.order ? 'sort' : null, join: st.join ? 'nested-loop' : null, joinKind: st.join ? st.join.kind : null, group: grouped ? 'hash' : null };
+    const joinSteps = st.join ? joinPlanOf(st) : null;
+    return {
+      plan: plan.plan,
+      column: plan.column,
+      order: st.order ? 'sort' : null,
+      join: joinSteps ? joinSteps[0] : null,
+      joinKind: st.join ? st.join.kind : null,
+      joinSteps,
+      group: grouped ? 'hash' : null,
+    };
   }
 
   // The xid below which no live snapshot can see: the smallest open snapshot

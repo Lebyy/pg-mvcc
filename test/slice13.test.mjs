@@ -100,7 +100,7 @@ test('slice 13: WHERE on either side filters before the join', () => {
 test('slice 13: ORDER BY over joined rows keeps NULLs last for ASC and first for DESC, then LIMIT', () => {
   const db = Database.open(fresh('order'));
   seed(db);
-  // note: grace 'x', ada NULL, linus NULL — NULLs last for ASC, ties keep nested-loop order
+  // note: grace 'x', ada NULL, linus NULL — NULLs last for ASC, ties keep the join's scan order
   assert.deepEqual(names(db.query('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id ORDER BY emp.note ASC')),
     ['grace', 'ada', 'linus']);
   assert.deepEqual(names(db.query('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id ORDER BY emp.note DESC')),
@@ -138,10 +138,10 @@ test('slice 13: rejected join forms have named errors, and a join respects snaps
   assert.deepEqual(db.query('SELECT dept.name AS team, COUNT(*) AS n FROM emp JOIN dept ON emp.dept_id = dept.id GROUP BY dept.name ORDER BY team'),
     [{ team: 'eng', n: 2 }, { team: 'ops', n: 1 }]);
   assert.deepEqual(db.query('SELECT COUNT(*) AS n FROM emp JOIN dept ON emp.dept_id = dept.id'), [{ n: 3 }]);
-  // explain reports the left table's access path and the nested-loop join
+  // explain reports the left table's access path and the hash join
   const e = db.explain('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id WHERE emp.id = 1');
   assert.equal(e.plan, 'index');
-  assert.equal(e.join, 'nested-loop');
+  assert.equal(e.join, 'hash');
   assert.equal(db.explain('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id WHERE dept.id = 1').plan, 'seq');
   assert.equal(db.explain('SELECT * FROM emp JOIN dept ON emp.dept_id = dept.id ORDER BY salary').order, 'sort');
   // snapshot visibility: an old snapshot sees the pre-update join, the new one sees the change

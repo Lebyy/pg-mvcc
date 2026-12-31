@@ -202,9 +202,9 @@ test('slice 20: RIGHT/FULL compose with DISTINCT ON, NULLS placement and explain
     'ORDER BY team DESC NULLS FIRST, who ASC NULLS LAST').map((r) => `${r.team}/${r.who}`), [
     'null/ghost', 'null/mira', 'ops/linus', 'eng/ada', 'eng/grace', 'empty/null',
   ]);
-  // explain names the join kind and stays a nested loop
+  // explain names the join kind; a single equality is a hash join
   const r = db.explain('SELECT d.name AS team, COUNT(*) AS n FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id GROUP BY d.name');
-  assert.equal(r.join, 'nested-loop');
+  assert.equal(r.join, 'hash');
   assert.equal(r.joinKind, 'right');
   assert.equal(r.group, 'hash');
   const f = db.explain('SELECT e.name AS who, d.name AS team FROM emp e FULL JOIN dept d ON e.dept_id = d.id ORDER BY team ASC');

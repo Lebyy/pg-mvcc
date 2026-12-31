@@ -255,9 +255,11 @@ test('slice 23: ORDER BY, DISTINCT, WHERE and LIMIT compose on the chain, and it
   t.commit();
   const after = db.snapshot();
   assert.deepEqual(after.query(`SELECT p.title AS title ${chain} WHERE p.id = 5`), [{ title: 'wip' }]);
-  // explain: the chain is still a nested loop and reports the first join's kind
+  // explain: the first chain step is the hash join, the second stays the
+  // nested loop, and it reports the first join's kind
   const ex = db.explain(`SELECT e.name AS who ${chain}`);
-  assert.equal(ex.join, 'nested-loop');
+  assert.equal(ex.join, 'hash');
+  assert.deepEqual(ex.joinSteps, ['hash', 'nested-loop']);
   assert.equal(ex.joinKind, 'inner');
   const exl = db.explain('SELECT e.name AS who FROM emp e LEFT JOIN dept d ON e.dept_id = d.id LEFT JOIN project p ON p.emp_id = e.id');
   assert.equal(exl.joinKind, 'left');

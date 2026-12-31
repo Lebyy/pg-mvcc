@@ -114,9 +114,9 @@ test('slice 17: self-join composes with GROUP BY, HAVING and expressions', () =>
     'SELECT LOWER(b.name) AS mgr, COUNT(*) AS reports FROM emp a JOIN emp b ON a.manager_id = b.id GROUP BY 1 ORDER BY mgr'), [
     { mgr: 'ada', reports: 2 }, { mgr: 'grace', reports: 1 },
   ]);
-  // explain names the nested loop and hash group on the self-join
+  // explain names the hash join and hash group on the self-join
   const ex = db.explain('SELECT b.name AS mgr, COUNT(*) AS reports FROM emp a JOIN emp b ON a.manager_id = b.id GROUP BY b.name');
-  assert.equal(ex.join, 'nested-loop');
+  assert.equal(ex.join, 'hash');
   assert.equal(ex.joinKind, 'inner');
   assert.equal(ex.group, 'hash');
   db.close();

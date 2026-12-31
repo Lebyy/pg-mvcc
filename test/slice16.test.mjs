@@ -116,7 +116,7 @@ test('slice 16: GROUP BY expression and ordinal over joined rows', () => {
   // explain still reports hash grouping for an expression/ordinal group
   const ex = db.explain('SELECT LOWER(d.name) AS team, COUNT(*) AS n FROM emp e JOIN dept d ON e.dept_id = d.id GROUP BY 1');
   assert.equal(ex.group, 'hash');
-  assert.equal(ex.join, 'nested-loop');
+  assert.equal(ex.join, 'hash');
   assert.equal(ex.joinKind, 'inner');
   const ex2 = db.explain('SELECT dept, COUNT(*) AS n FROM people GROUP BY 1');
   assert.equal(ex2.group, 'hash');

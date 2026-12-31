@@ -174,15 +174,52 @@ those paths are unchanged (the grouped-path noise from slice 27 still stands). T
 scan reads the index's whole key list to place NULLs, so it is not a streaming
 merge and does not stop reading keys early.
 
+
+## Slice 29 — streaming ordered cursor vs whole-key-list walk (`ORDER BY <indexed> LIMIT 10`, key reads counted)
+
+Interleaved harness (`/tmp/bench29.mjs`), `before` = `e310c49` (slice 28: read
+the index's whole key list, stop only at the `LIMIT`), `after` = working tree
+(slice 29: streaming cursor over the sorted map, stop as soon as the `LIMIT` is
+satisfied). Data built **once** and copied per side so setup never lands in the
+numbers; `t (id INT PRIMARY KEY, v INT, w TEXT)`, `N` rows, `v = (i * 7919) % 100000`,
+`w = 'w' || (i % 1000)`, `CREATE INDEX ON t (v)`, **no NULL keys**; `LIMIT 10`
+fixed; 7-run median, one warm query per side; Node v24.22.3, this Mac.
+
+**Key reads** = index key entries touched by one query, measured as the
+`indexStats('t','v').keyReads` delta after the slice-29 instrumentation (the
+`before` column is the index's key count, because the slice-28 walk reads the
+whole key list). This is the honest metric; ms is secondary.
+
+| Query | N | Keys before | Keys after | ms before | ms after |
+|---|---|---|---|---|---|
+| `ORDER BY v LIMIT 10` | 1000 | 1000 | 10 | 0.14 | 0.09 |
+| | 10000 | 10000 | 10 | 0.81 | 0.56 |
+| | 100000 | 100000 | 10 | 9.63 | 6.98 |
+| `ORDER BY v DESC LIMIT 10` | 1000 | 1000 | 10 | 0.12 | 0.09 |
+| | 10000 | 10000 | 10 | 1.01 | 0.79 |
+| | 100000 | 100000 | 10 | 9.34 | 6.80 |
+
+**Honest reading: the key-read count drops from the whole key list to the
+LIMIT, in both directions** — 100000 → 10 keys at N=100000 (a 10000× reduction
+in keys touched), and the ms follows (9.63 → 6.98 / 9.34 → 6.80 at N=100000;
+the remaining time is the per-key visibility check, not key reads). This holds
+only for the one shape claimed: single-column index, one sort key, `LIMIT`, no
+`WHERE`, **and no NULL key in the index**. Any NULL key falls back to the
+slice-28 whole-key-list walk (`explain().order` = `'index-limit'`), and every
+out-of-shape `ORDER BY` keeps its previous path. It is still a sorted map, not
+a B-tree, and the cursor still materialises the collected rows.
+
 ## Reproducing
 
 - Bench scripts: `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
-  slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table) and `/tmp/bench28.mjs`
-  (interleaved slice 28 table); all import
+  slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table) `/tmp/bench28.mjs`
+  (interleaved slice 28 table) and `/tmp/bench29.mjs` (slice 29 key-read
+  table); all import
   `src/index.js` and take module paths as `argv[2]`/`argv[3]`.
 - Before worktrees: `git worktree add /tmp/pgmvcc-ae3b4df ae3b4df`,
   `git worktree add /tmp/pgmvcc-cbcf4a3 cbcf4a3` and
   `git worktree add /tmp/pgmvcc-e260d59 e260d59` and
-  `git worktree add /tmp/pgmvcc-0d73eca 0d73eca`.
+  `git worktree add /tmp/pgmvcc-0d73eca 0d73eca` and
+  `git worktree add /tmp/pgmvcc-e310c49 e310c49`.
 - Node version: v24.22.3 (`node --version`); numbers vary ±10% run to run on this machine,
   which is why the deltas above are read as noise unless they are large and consistent.

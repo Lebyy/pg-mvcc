@@ -159,7 +159,7 @@ test('slice 21: CROSS JOIN composes with DISTINCT/DISTINCT ON, explain, and oute
   ]);
   // explain reports the cartesian nested loop; a CROSS step has no key
   assert.deepEqual(db.explain('SELECT * FROM emp e CROSS JOIN dept d'), {
-    plan: 'seq', column: null, order: null, join: 'nested-loop', joinKind: 'cross', joinSteps: ['nested-loop'], group: null,
+    plan: 'seq', column: null, order: null, join: 'nested-loop', joinKind: 'cross', joinSteps: ['nested-loop'], buildSide: null, joinRows: null, group: null,
   });
   assert.equal(db.explain('SELECT COUNT(*) AS n FROM emp e, dept d').joinKind, 'cross');
   // the outer joins are untouched: LEFT still NULL-fills, RIGHT still mirrors

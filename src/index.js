@@ -1307,12 +1307,23 @@ class Snapshot {
       // the secondary index narrows the keys; visibility and "newest visible
       // version per primary key" are still decided per tuple, exactly as the
       // heap scan does, so a superseded or in-flight version cannot surface.
+      // slice 40: the newest-version check reads the primary-key index chain
+      // (one map lookup) instead of walking the heap tuple list, so a
+      // projection that only needs indexed columns never fetches a heap row.
+      const primary = pk >= 0 ? this.db._index(table) : null;
+      if (primary) primary._sync();
       for (const { tuples } of this.db._index(table, plan.column).range(where)) {
         for (const t of tuples) {
           if (!this._visible(t)) continue;
           if (!matches(t)) continue;
-          if (pk >= 0 && tbl.tuples.some((u) => u !== t && u.table === table
-            && u.values[pk] === t.values[pk] && this._visible(u) && u.xmin > t.xmin)) continue;
+          if (primary) {
+            const chain = primary.byKey.get(primary._mapKey(t.values[pk])) || [];
+            if (!this._visibleVersion(chain, pk, t)) continue;
+          } else if (pk >= 0) {
+            this.db.heapRowsFetched++;
+            if (tbl.tuples.some((u) => u !== t && u.table === table
+              && u.values[pk] === t.values[pk] && this._visible(u) && u.xmin > t.xmin)) continue;
+          }
           out.push(t);
         }
       }
@@ -1321,6 +1332,7 @@ class Snapshot {
     for (const t of tbl.tuples) {
       if (t.table !== table) continue;
       this.db.heapRowsScanned++;
+      this.db.heapRowsFetched++;
       if (!this._visible(t)) continue;
       if (!matches(t)) continue;
       if (pk >= 0) {
@@ -2425,6 +2437,7 @@ export class Database {
     this.walIndex = new Map(); // slot -> {appliedLsn, pages} latest index image seen in the WAL
     this.walReplayed = 0; // heap records replayed from the WAL on this open
     this.heapRowsScanned = 0; // slice 34: rows visited by a full heap scan (the top-N fallback)
+    this.heapRowsFetched = 0; // slice 40: heap tuples read to resolve newest-visible-version
     this.walFd = null;
     this.heapFd = null;
     this._open = false;

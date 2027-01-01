@@ -579,6 +579,53 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 40 — covering-index-only projection read (`heapRowsFetched` = 0)
+
+Before: commit `9e9cb1d` (slice 39) — a `SELECT g FROM t WHERE g = 7` already
+reported `plan: 'secondary-index'` and `heapRowsScanned` delta 0, but the
+newest-visible-version check still walked the **heap** tuple list per row
+(`tbl.tuples.some`), and no `heapRowsFetched` counter existed to see it.
+After: the working tree — the check reads the **primary-key index chain**
+(one map lookup), so a projection of indexed columns fetches **0** heap rows;
+`db.heapRowsFetched` is the new counter (heap tuple reads for version
+resolution), and the seq scan increments it too.
+
+Method: each side in its **own Node process**, Node **v24.22.3**, arm64,
+macOS 27.2.1, `t (id INT PRIMARY KEY, g INT, n INT)` with `g = i % 10`,
+`CREATE INDEX ON t (g)`, 7 runs, **median**, timed region = one `db.query(...)`
+on a fresh database per run.
+
+| shape | N | before plan | after plan | before heapRowsFetched | after heapRowsFetched | before ms | after ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `SELECT g WHERE g = 7` | 200 | secondary-index | secondary-index | (no counter) | **0** | 0.53 | **0.09** |
+| `SELECT g WHERE g = 7` | 20000 | secondary-index | secondary-index | (no counter) | **0** | 524.41 | **0.65** |
+| `SELECT g, n WHERE g = 7` | 20000 | secondary-index | secondary-index | (no counter) | **0** | 274.41 | **0.76** |
+| `SELECT * WHERE g = 7` | 20000 | secondary-index | secondary-index | (no counter) | **0** | 108.69 | **0.65** |
+| `SELECT g ORDER BY g LIMIT 5` (control) | 20000 | secondary-index | secondary-index | (no counter) | 0 | 242.39 | 227.16 |
+| **tiny N=5** `SELECT g, n WHERE g = 3` | 5 | secondary-index | secondary-index | (no counter) | 0 | 0.067 | **0.138** |
+| **tiny N=20** `SELECT g, n WHERE g = 3` | 20 | secondary-index | secondary-index | (no counter) | 0 | 0.110 | 0.085 |
+| **tiny N=100** `SELECT g, n WHERE g = 3` | 100 | secondary-index | secondary-index | (no counter) | 0 | 0.108 | 0.085 |
+
+Reading the table honestly:
+
+- **The durable claim is the counter, not the ms.** `heapRowsFetched` delta
+  is **0** for every projection shape, including `SELECT *` (the secondary
+  index entry carries the full row values, so no heap tuple is read). The
+  ms numbers follow from removing an O(rows) walk per row: 524.41 → 0.65 ms
+  at N=20000 for `SELECT g`, 274.41 → 0.76 for `SELECT g, n`, 108.69 → 0.65
+  for `SELECT *`.
+- **The honest losing row is the tiny table: N=5 0.067 → 0.138 ms.** A
+  5-row table through the index path pays the index lookup and chain walk for
+  no benefit; N=20 (0.110 → 0.085) and N=100 (0.108 → 0.085) are already
+  wins. The path is chosen by shape, not by a cost model.
+- **The control is unchanged** (242.39 → 227.16 ms, both `'secondary-index'`;
+  the ordered cursor was not touched this slice).
+- **What this does NOT claim:** no new plan value (still `'secondary-index'`
+  — the plan is the same secondary-index read, only the version check moved
+  off the heap), no cost model / planner (tiny tables lose and are measured),
+  no `!=` index-only for a composite index, no B-tree page format. The
+  `!=` projection shape (`SELECT g WHERE g != 7`) still takes the heap.
+
 ## Slice 39 — `!=` index-only `COUNT(*)` (and where the index walk loses)
 
 Before: commit `fc657a4` (slice 38) — a `!=`-only predicate on a single-column

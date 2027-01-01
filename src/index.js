@@ -290,7 +290,15 @@ function indexCountOf(st, tbl) {
     // alone, or a `!=`-only predicate, leaves `range()` with no bound and
     // would count nothing. Mirror `_plan`'s rule here.
     const lead = where.find((p) => p.col === names[0] && p.op !== 'ne');
-    if (!lead) continue;
+    if (!lead) {
+      // slice 39: a single-column secondary index can still answer a `!=`
+      // count without the heap — the index holds every key, so count every
+      // key except the excluded value(s) and re-check each tuple's own
+      // values. A COMPOSITE index with only `!=` stays on the heap: its
+      // range needs a real bound on the leading column.
+      if (names.length === 1) return { col: names[0], name: names[0] };
+      continue;
+    }
     return { col: names.length === 1 ? names[0] : key, name: names[0] };
   }
   return null;
@@ -1335,7 +1343,10 @@ class Snapshot {
     const pk = tbl.columns.findIndex((c) => c.pk);
     const idx = this.db._index(table, col);
     idx._sync();
-    const range = where
+    // a `!=`-only predicate has no range bound, so walk every key and let
+    // the per-tuple predicate re-check below exclude the value(s).
+    const onlyNe = where && where.every((p) => p.op === 'ne');
+    const range = where && !onlyNe
       ? idx.range(where)
       : idx.keys.map((k) => ({ key: k, tuples: idx.byKey.get(idx._mapKey(k)) }));
     // the key range is only a bound; the predicates are re-checked on the

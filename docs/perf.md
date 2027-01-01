@@ -579,6 +579,52 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 39 — `!=` index-only `COUNT(*)` (and where the index walk loses)
+
+Before: commit `fc657a4` (slice 38) — a `!=`-only predicate on a single-column
+secondary index fell back to the heap (`plan: 'seq'`), so `COUNT(*) WHERE g != 7`
+at N=20000 cost ~900 ms. After: the working tree — a **single-column** index
+walks its keys and re-checks the predicate per tuple (`plan: 'index-only'`),
+so the count is the arithmetic complement of the excluded key(s) without a
+heap scan. A **composite** `(g, n)` index with only `!=` still falls back to
+`seq` (its range needs a real bound on the leading column); `!=` on an
+unindexed column still falls back to `seq`.
+
+Method: each side in its **own Node process**, Node **v24.22.3**, arm64,
+macOS 27.2.1, `t (id INT PRIMARY KEY, g INT, n INT)` with `g = i % 10` (10
+distinct keys) unless the row says otherwise, `CREATE INDEX ON t (g)`, 7 runs,
+**median**, timed region = one `db.query(...)` on a fresh database per run.
+`keys` = `indexStats().keyReads` delta for the query.
+
+| shape | N | before plan | after plan | before ms | after ms | after keys |
+| --- | --- | --- | --- | --- | --- | --- |
+| `WHERE g != 7` (10 keys) | 200 | seq | **index-only** | 0.44 | **0.11** | 10 |
+| `WHERE g != 7` (10 keys) | 5000 | seq | **index-only** | 62.49 | **0.52** | 10 |
+| `WHERE g != 7` (10 keys) | 20000 | seq | **index-only** | 903.60 | **3.46** | 10 |
+| `WHERE g = 7` (control) | 20000 | index-only | index-only | 0.73 | 0.33 | 1 |
+| **high-cardinality N=3** `WHERE g != 1` | 3 | seq | **index-only** | 0.079 | **0.098** | 3 |
+| **high-cardinality N=10** `WHERE g != 1` | 10 | seq | **index-only** | 0.101 | **0.104** | 10 |
+| **high-cardinality N=50** `WHERE g != 1` | 50 | seq | **index-only** | 0.167 | **0.240** | 50 |
+
+Reading the table honestly:
+
+- **The durable claim is the plan and the key count, not the ms.** The
+  `!=` count on a single-column index no longer scans the heap: at N=20000
+  it walks 10 keys instead of 20000 rows, and 903.60 → 3.46 ms is the
+  measurement of that. At N=5000: 62.49 → 0.52 ms; at N=200: 0.44 → 0.11 ms.
+- **The losing rows are the tiny high-cardinality tables: N=3 0.079 → 0.098,
+  N=50 0.167 → 0.240 ms.** When the table has as many distinct keys as rows,
+  walking the key list plus the per-tuple visibility re-check costs more than a
+  3-to-50-row heap scan. The N=10 row (0.101 → 0.104) is within noise. The
+  index path is chosen by shape, not by a cost model, so these small tables
+  pay a little for the plan; a future slice could keep the heap for tiny
+  cardinality.
+- **The control is unchanged** (0.73 → 0.33 ms, both `'index-only'`).
+- **What this does NOT claim:** no new plan value (still `'index-only'`), no
+  `!=` index-only path for a **composite** index (falls back to `seq`), no
+  planner or cost model, no covering-index read beyond a bare `COUNT(*)`, no
+  `!=` on an unindexed column (falls back to `seq`).
+
 ## Slice 38 — composite-index `COUNT(*)` correctness (and the cost of falling back)
 
 Before: commit `c95eac0` (slice 37) — `indexCountOf` accepted a predicate on

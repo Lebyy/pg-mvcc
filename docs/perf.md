@@ -449,3 +449,71 @@ worktree `git worktree add /tmp/pgmvcc-b1001a5 b1001a5`.
   `git worktree add /tmp/pgmvcc-b8e1d12 b8e1d12`.
 - Node version: v24.22.3 (`node --version`); numbers vary ±10% run to run on this machine,
   which is why the deltas above are read as noise unless they are large and consistent.
+
+## Slice 34 — group-size-vs-LIMIT decision before choosing the merge
+
+Shape: the same fixture as slice 33 — `t (id INT PRIMARY KEY, a INT, b INT)`,
+`N` rows, `a = i % G`, `b = (i * 7) % 97`, `CREATE INDEX ON t (a)`,
+`SELECT * FROM t ORDER BY a, b LIMIT 10`. `G = 1` is the tie-heavy
+single-group loss row; `G = 100/500/2000` are the winning rows (a group
+holds 10 rows, so the first group already fills the LIMIT).
+
+Rule (slice 34): before taking the merge, compare the **first group's**
+row count with `LIMIT`. If the first group holds more than
+`MERGE_GROUP_FACTOR * LIMIT` rows (factor = 2), the merge is declined and
+the executor falls through to the top-N heap; `explain().order` then
+reports **`'top-n'`** — the value it reported before slice 33, not a sixth
+plan value. **Why 2**: the heap keeps at most `LIMIT` rows in its heap and
+never sorts more than `LIMIT` at a time, while the merge sorts the whole
+first group in memory; once that group is more than twice the LIMIT, the
+in-memory sort it pays for is strictly larger than the heap's bounded sort.
+The lookahead reads the first key's tuple count straight from the in-memory
+key map, not the cursor, so it is not a key read.
+
+Metric: **index keys touched** (`indexStats('t','a').keyReads` delta)
+**and heap rows scanned** (`db.heapRowsScanned` delta, added in slice 34;
+`0` for the merge rows, `N` for a full heap scan). `before` = `56bd896`
+(slice 33 merge, no group-size check); `after` = the slice-34 working
+tree. The heap baseline `b1001a5` (slice 32, top-N heap over a full heap
+scan) is listed too, since the `G = 1` row falls back to exactly that
+path. Each side in its **own Node process**, 7 timed runs, median; data
+built once per shape and copied per side. Node v24.22.3, arm64,
+macOS 27.2.1. The `b1001a5` column has no `heapRowsScanned` counter (it
+predates slice 34); its heap path scans all `N` rows by construction.
+
+| N | G | rows out | plan after | keys read | heap rows scanned | heap ms (b1001a5) | merge ms (56bd896) | after ms |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| 1000 | 100 | 10 | merge | 1 | 0 | 7.85 | 0.14 | 0.17 |
+| 5000 | 500 | 10 | merge | 1 | 0 | 157.20 | 0.38 | 0.52 |
+| 20000 | 2000 | 10 | merge | 1 | 0 | 866.73 | 1.28 | 1.37 |
+| **20000** | **1** | **10** | **top-n (declined)** | **0** | **20000** | **720.88** | **952.06** | **931.43** |
+
+Reading the table honestly:
+
+- **The losing row stops losing**: at `G = 1` the first group holds all
+  20000 rows (`> 2 * 10`), so slice 34 declines the merge, reads **0**
+  index keys and scans the heap (20000 rows) with the bounded top-N heap
+  instead of sorting the whole group in memory. On this run the merge
+  measured **952.06 ms** and the fallback **931.43 ms**; the slice-33 run
+  measured **822.21 → 1469.93 ms**, so the ms swing on this row is noisy
+  across runs, and the durable evidence is the **plan**: keys read 1 → 0
+  and the whole-group sort is gone. No claim of a large ms win on this
+  row.
+- **The winning rows do not regress in plan**: `G = 100/500/2000` still
+  report the merge, read **1** index key, scan **0** heap rows, and the ms
+  are within noise of slice 33 (0.14 → 0.17, 0.38 → 0.52, 1.28 → 1.37;
+  the rule adds one O(1) lookahead). Against the heap baseline they are
+  the same large win as slice 33 (7.85 → 0.17, 157.20 → 0.52,
+  866.73 → 1.37).
+- **No sixth plan value**: a declined shape reports `'top-n'`, the prior
+  value, because it really is the prior top-N plan — not a new one. The
+  five order values are unchanged: `'sort'`, `'top-n'`, `'index-limit'`,
+  `'index-limit-stream'`, `'index-limit-stream-null'`,
+  `'index-limit-merge'`.
+- Every prior shape is re-tested **by name** in `test/slice34.test.mjs`:
+  single-key (`'index-limit-stream'`, `'index-limit-stream-null'`,
+  `'index-limit'`), the two-key merge, `DESC`, NULL key, non-indexed
+  first key, `WHERE`, `GROUP BY`, `DISTINCT`, composite index, no LIMIT
+  (`'sort'`).
+- The bound `MERGE_GROUP_FACTOR = 2` is a chosen, justified constant, not
+  a measured optimum; no claim is made that 2 is the best cut-off.

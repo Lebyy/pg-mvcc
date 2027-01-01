@@ -326,6 +326,24 @@ function indexMergeOf(st, tbl) {
   };
 }
 
+// Slice 34: the group-size-vs-LIMIT decision. The merge's win is the skipped
+// heap scan; its cost is sorting the first group in memory. The top-N heap
+// keeps at most LIMIT rows in its heap (it never sorts more than LIMIT at a
+// time). So the bound is: if the first group alone holds more than
+// MERGE_GROUP_FACTOR * LIMIT rows, the in-memory sort of that group costs
+// more than the heap's bounded sort and the merge is declined — the executor
+// falls through to the top-N heap, and explain() reports 'top-n' (the same
+// value it reported before slice 33, not a new plan). The lookahead reads the
+// first key's tuple count straight from the in-memory key map; it does not
+// walk the cursor, so it is not counted as a key read.
+const MERGE_GROUP_FACTOR = 2;
+
+function mergeFirstGroupExceeds(idx, limit, factor = MERGE_GROUP_FACTOR) {
+  if (!idx.keys.length) return false;
+  const first = idx.byKey.get(idx._mapKey(idx.keys[0])) || [];
+  return first.length > factor * limit;
+}
+
 // The output key that carries a DISTINCT ON column: the projection's output
 // name when the column was projected, otherwise the column name itself.
 function distinctKeyOf(row, col, st) {
@@ -1232,6 +1250,7 @@ class Snapshot {
     }
     for (const t of tbl.tuples) {
       if (t.table !== table) continue;
+      this.db.heapRowsScanned++;
       if (!this._visible(t)) continue;
       if (!matches(t)) continue;
       if (pk >= 0) {
@@ -1432,6 +1451,9 @@ class Snapshot {
       const midx = this.db._index(st.table, idxMerge.col);
       midx._sync();
       if (midx.hasNull) idxMerge = null;
+      // slice 34: decline the merge when the first group alone is larger
+      // than the bound relative to LIMIT (it would sort that whole group)
+      else if (mergeFirstGroupExceeds(midx, st.limit)) idxMerge = null;
     }
     const rows = (idxOrder || idxMerge) ? null : this._rows(st.table, st.where);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
@@ -2265,6 +2287,7 @@ export class Database {
     this.indexes = new Map(); // table -> KeyIndex (lazy, versioned)
     this.indexSources = new Map(); // table -> 'disk' | 'rebuilt' | 'memory'
     this.indexWrites = new Map(); // slot -> {pagesWritten, pagesTotal} for the last flush
+    this.heapRowsScanned = 0; // slice 34: rows visited by a full heap scan (the top-N fallback)
     this.walFd = null;
     this.heapFd = null;
     this._open = false;
@@ -2679,7 +2702,8 @@ export class Database {
     if (idxMerge) {
       const midx = this._index(st.table, idxMerge.col);
       midx._sync();
-      mergePath = midx.hasNull ? null : 'index-limit-merge';
+      mergePath = (midx.hasNull || mergeFirstGroupExceeds(midx, st.limit))
+        ? null : 'index-limit-merge';
     }
     // the streaming cursor runs when the index carries no NULL key; any
     // NULL key (or a NULL placement the clause could need) keeps the

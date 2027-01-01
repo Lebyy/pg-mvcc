@@ -8,9 +8,9 @@ A small **Postgres-flavoured storage engine** in plain Node.js: heap pages, tupl
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Runtime dependencies](https://img.shields.io/badge/runtime_dependencies-0-3B82F6?style=for-the-badge)](#-how-it-works)
-[![Tests](https://img.shields.io/badge/tests-226_passing-22D3A6?style=for-the-badge)](#-tests)
+[![Tests](https://img.shields.io/badge/tests-231_passing-22D3A6?style=for-the-badge)](#-tests)
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge)](LICENSE)
-[![Status](https://img.shields.io/badge/status-slice_40-FBBF24?style=for-the-badge)](#-scope-and-limits)
+[![Status](https://img.shields.io/badge/status-slice_41-FBBF24?style=for-the-badge)](#-scope-and-limits)
 
 [**Demo**](#-the-one-command-demo) · [**API**](#-api) · [**How it works**](#-how-it-works) · [**Limits**](#-scope-and-limits)
 
@@ -136,7 +136,7 @@ SQL subset: `CREATE TABLE (INT|TEXT|BOOL, PRIMARY KEY)`, `INSERT ... VALUES`, `U
 ## 🧪 Tests
 
 ```bash
-npm test        # node --test test/*.test.mjs → 132 passing
+npm test        # node --test test/*.test.mjs → 231 passing
 ```
 
 | Test | What it pins |
@@ -307,6 +307,11 @@ npm test        # node --test test/*.test.mjs → 132 passing
 | `slice 36: a clean reopen replays and rebuilds nothing` | `replayedFromWal: 0`, `rebuiltFromHeap: 0`, `pagesRepaired: 0`, `source: 'disk'` |
 | `slice 36: an unusable index image (truncated) still falls back to a heap rebuild, counted separately` | after `checkpoint()` truncates the WAL: `rebuiltFromHeap: 1`, `replayedFromWal: 0`, rows still right |
 | `slice 36: every existing explain() shape keeps its value by name after the WAL change` | `'index-limit-merge'`, `'index-limit-stream'`, `'index-limit-stream-null'`, `'secondary-index'`, `'top-n'`, `'sort'`, `'index'`, `'seq'`, `'index-nested-loop'` all re-asserted |
+| `slice 41: the on-disk index grows with key count and one insert rewrites one page, not the image` | `pagesTotal` grows with keys; a single insert rewrites 1 page (`pagesWritten` delta 1), not the whole image |
+| `slice 41: a key lookup walks the page directory in O(log n) page visits, counted by pagesVisited` | `indexLookup` returns the slot; `pagesVisited` delta is `<= 1 + ceil(log2(pages)) + 1` |
+| `slice 41: a data page is an ordered slot frame with a header and a crc footer, not one JSON blob` | page image has `>= 3` lines; header `magic`/`page`/`slots`; slot lines ordered by key; footer `crc32` matches the body |
+| `slice 41: the slot frame survives reopen, WAL replay and the incremental page write` | reopen, crash-replay and one-insert flush all keep the same slot set and lookup result |
+| `slice 41: every prior plan, order, join and group value is unchanged by name` | `seq`, `index`, `secondary-index`, `index-only`, all five live `order` values, `hash`/`index-nested-loop`/`nested-loop`, `builtSide`/`buildSide`, `group` — each asserted |
 | `slice 40: SELECT g FROM t WHERE g = 7 is answered from the index with zero heap rows fetched` | 20 rows, values hand-computed, `heapRowsFetched` delta 0, `plan` `'secondary-index'` |
 | `slice 40: SELECT g, n FROM t WHERE g = 7 returns the hand-computed set and fetches no heap row` | `n` values equal the hand-computed id set, `heapRowsFetched` delta 0 |
 | `slice 40: SELECT g FROM t WHERE g = 7 still has the secondary-index plan value and no order value` | `plan` `'secondary-index'`, `order` null, `COUNT(*)` stays `'index-only'` |
@@ -370,7 +375,7 @@ npm test        # node --test test/*.test.mjs → 132 passing
 
 ## 🚧 Scope and limits
 
-Honest list for **slice 40** — each of these is a real gap, not a TODO we claim is done. What this does **NOT** claim: **no join ordering or planner** (deferred: no cost model yet, unbounded), **no covering-index-only read beyond a single-table secondary-index projection** (a `!=` projection still takes the heap; a join still reads the heap per probed row), no `!=` index-only path for a **composite** index (it falls back to the heap), no cost model (tiny tables lose on ms and are measured), no B-tree page format.
+Honest list for **slice 41** — each of these is a real gap, not a TODO we claim is done. What this does **NOT** claim: **no join ordering or planner** (deferred: no cost model yet, unbounded), **no covering-index-only read beyond a single-table secondary-index projection** (a `!=` projection still takes the heap; a join still reads the heap per probed row), no `!=` index-only path for a **composite** index (it falls back to the heap), no cost model (tiny tables lose on ms and are measured), **no B-tree page split or rebalance** (the index is a sorted map written as ordered slot frames, not a balanced tree), and no projection through the index that needs the heap for a `!=`.
 
 - **Covering-index-only projection read (slice 40).** A single-table `SELECT g FROM t WHERE g = 7` (and `SELECT g, n`, `SELECT *`) is answered from the secondary index with **zero heap rows fetched** — the newest-visible-version check now reads the primary-key index chain instead of walking the heap tuple list. New counter `db.heapRowsFetched` (heap tuple reads for version resolution); at N=20000 `SELECT g WHERE g = 7` goes 524.41 → 0.65 ms. Honest loss: a tiny table (N=5) pays for the index path (0.067 → 0.138 ms), measured in [`docs/perf.md`](docs/perf.md). A `!=` projection still takes the heap.
 - **`!=` index-only `COUNT(*)` (slice 39).** A **single-column** secondary index now answers a `!=`-only predicate without the heap: it walks its keys and re-checks the predicate per tuple, so `COUNT(*) WHERE g != 7` returns the complement of the excluded key(s) and reports `'index-only'`. At N=20000 with 10 distinct keys that is 10 keys touched instead of 20000 heap rows (903.60 → 3.46 ms). A **composite** `(g, n)` index with only `!=` still falls back to `seq` (its range needs a real bound on the leading column); `!=` on an unindexed column still falls back to `seq`. Honest loss: tiny high-cardinality tables pay for the index walk (N=50 0.167 → 0.240 ms), measured in [`docs/perf.md`](docs/perf.md).
@@ -452,7 +457,8 @@ Honest list for **slice 40** — each of these is a real gap, not a TODO we clai
 38. **slice 38 (done):** composite-index `COUNT(*)` correctness — a `(g, n)` index answers `COUNT(*)` only when the predicate has a real bound on the leading column; a trailing-column-only or `!=`-only predicate falls back to the heap and returns the right count (was 0 from the index); the `!=` fallback costs ms and is reported; 214 tests.
 39. **slice 39 (done):** `!=` index-only `COUNT(*)` for a single-column secondary index — walks keys and re-checks per tuple; composite and unindexed `!=` still fall back to the heap; the tiny high-cardinality loss is measured; 220 tests.
 40. **slice 40 (done):** covering-index-only projection read — a single-table `SELECT g FROM t WHERE g = 7` (also `SELECT g, n`, `SELECT *`) fetches zero heap rows; new `heapRowsFetched` counter; the tiny-table loss is measured; 226 tests. Join ordering/planner is **deferred** in this roadmap (no cost model yet, unbounded).
-41. **next:** a B-tree page format (the index is still a sorted map in a page image); a `!=` projection through the index; a covering read for joins.
+41a. **slice 41 (done, the page-format clause of item 41):** B-tree page format for the index image — the index is no longer one JSON blob per page: each data page is an ordered slot frame (header line with magic/page/slot count/first+last key, one line per key slot in key order, a crc32 footer line), plus a header page directory (first key of each page, thinned by `stride`) and a 1-based page number. New `db.pagesVisited` counter: `indexLookup(table, col, key)` binary-searches the directory and reads only the page(s) it points at, so a lookup is `<= 1 + ceil(log2(pages)) + 1` page visits and one insert rewrites one page (`pagesWritten` delta 1) instead of the whole image. Measured in `docs/perf.md`: the new lookup is **slower on ms than the old read at every size** (N=50 0.094 → 0.139, N=500 0.119 → 0.151, N=10000 0.082 → 0.171 ms, with `pagesVisited` = 2 at all three; the before side is `db.query`, the after side `indexLookup`), and one-insert flush is 22.87 → 21.07 ms at N=50, 22.72 → 21.78 ms at N=500, and a **loss** at N=10000 (49.92 → 56.95 ms, pages 178 → 321). No B-tree split/rebalance yet. 231 tests.
+41. **next:** a `!=` projection through the index; a covering read for joins. (The B-tree page format clause is **done** in slice 41 above.)
 42. **deferred:** join ordering/planner — no cost model yet, unbounded; not silently reordered.
 
 ## 📄 License

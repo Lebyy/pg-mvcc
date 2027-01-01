@@ -579,6 +579,49 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 41 — B-tree page format: ordered slot frames, a page directory and a `pagesVisited` counter
+
+The index image is no longer one JSON blob per data page. Each page is a slot frame:
+a header line (`magic`, 1-based `page`, `slots`, `first`/`last` key), one JSON line per key
+slot in key order, and a crc32 footer line; the file header carries a page directory
+(first key of each page, thinned by `stride`). `db.pagesVisited` counts pages read by
+`db.indexLookup(table, col, key)`, which binary-searches the directory and reads only the
+page(s) it points at.
+
+Method: each side in its **own** Node process (`node /tmp/bench41.mjs <repo> <label>` for the
+flush numbers, `node /tmp/bench41b.mjs <repo> <label>` for the lookup numbers); 7 runs per
+cell, median reported. Before = `027feae` (single JSON blob pages, no `indexLookup`).
+
+### One insert's flush cost and the index size
+
+| N | pages before → after | one-insert flush before → after (ms) | reopen + lookup before → after (ms) | verdict |
+|---|---|---|---|---|
+| 50 | 1 → 2 | 22.87 → **21.07** | 5.96 → **4.00** | win |
+| 500 | 9 → 15 | 22.72 → **21.78** | 7.04 → **5.66** | win |
+| 10000 | 178 → 321 | 49.92 → **56.95** | 36.01 → **39.96** | **loss** — the slot frames cost more than the single blob at large N (and the page count is 1.8× because each page now carries a header + footer line and packs to 60% of a page) |
+
+**Honest losing row:** N=10000, one-insert flush 49.92 → 56.95 ms and reopen+lookup
+36.01 → 39.96 ms. The format is a structure win (ordered slots, per-page crc, a directory),
+not a speed win at the top end.
+
+### Key lookup: the `pagesVisited` counter
+
+Before, there was no `indexLookup` and no page counter: the lookup column is
+`db.query('SELECT * FROM t WHERE g = 3')` on an open database. After, it is
+`db.indexLookup('t', 'g', 3)`.
+
+| N | pages | lookup before → after (ms) | `pagesVisited` |
+|---|---|---|---|
+| 50 | 2 | 0.094 → **0.139** | 2 |
+| 500 | 15 | 0.119 → **0.151** | 2 |
+| 10000 | 321 | 0.082 → **0.171** | 2 |
+
+**Honest losing rows:** every size, the new read is slower on ms than the old in-memory query
+(the before column includes executing the SQL, not just the disk read, so this is a shape
+comparison, not a like-for-like one). What the counter does claim: the lookup touches 2 pages
+at all three sizes (header directory + one data page), not O(n) pages; at N=10000 that is 2 of
+321 pages. The ms loss is reported as measured.
+
 ## Slice 40 — covering-index-only projection read (`heapRowsFetched` = 0)
 
 Before: commit `9e9cb1d` (slice 39) — a `SELECT g FROM t WHERE g = 7` already

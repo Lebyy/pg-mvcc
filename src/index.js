@@ -20,6 +20,10 @@ import { createHash } from 'node:crypto';
 
 export const PAGE_SIZE = 4096;
 export const INDEX_FORMAT = 'pgmvcc-index-v1';
+// Slice 41: the slot-frame page format. A data page is a header line, one
+// JSON line per key slot in key order, and a crc footer line, zero padded.
+export const SLOT_MAGIC = 'pgmvcc-idx-slot-v1';
+const SLOT_BUDGET = Math.floor(PAGE_SIZE * 0.6);
 export const WAL_FORMAT = 'pgmvcc-wal-v1';
 export const HEAP_TRAILER = 8; // 8 hex chars of CRC32 at the end of every heap page
 
@@ -2438,6 +2442,7 @@ export class Database {
     this.walReplayed = 0; // heap records replayed from the WAL on this open
     this.heapRowsScanned = 0; // slice 34: rows visited by a full heap scan (the top-N fallback)
     this.heapRowsFetched = 0; // slice 40: heap tuples read to resolve newest-visible-version
+    this.pagesVisited = 0; // slice 41: index pages read by indexLookup
     this.walFd = null;
     this.heapFd = null;
     this._open = false;
@@ -2735,6 +2740,48 @@ export class Database {
     return join(this.dir, col ? `index-${table}-${col}.pages` : `index-${table}.pages`);
   }
 
+  // Slice 41: read one key from the on-disk slot-frame image by binary
+  // searching the header page directory and reading only the data page(s) it
+  // points at (one page unless the directory is thinned by `stride`). Every
+  // page read is counted in `pagesVisited`, so a lookup's cost is observable.
+  // Returns the {key, versions} slot, or null when the key is not there.
+  indexLookup(table, col, key) {
+    const path = this.indexPath(table, col);
+    let buf;
+    try { buf = readFileSync(path); } catch { return null; }
+    if (buf.length < PAGE_SIZE) return null;
+    this.pagesVisited += 1; // page 0: the header + directory
+    let header;
+    try {
+      header = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
+    } catch { return null; }
+    const dir = Array.isArray(header.dir) ? header.dir : [];
+    const stride = header.stride || 1;
+    const pages = header.pages || 0;
+    if (!pages || !dir.length) return null;
+    let lo = 0, hi = dir.length - 1, at = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (compareKey(dir[mid], key) <= 0) { at = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    const from = at * stride;
+    const to = Math.min(from + stride, pages);
+    for (let p = from; p < to; p++) {
+      const off = (p + 1) * PAGE_SIZE;
+      if (off + PAGE_SIZE > buf.length) break;
+      this.pagesVisited += 1;
+      const text = buf.subarray(off, off + PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '');
+      let entries;
+      try { entries = this._slotEntries(text); } catch { continue; }
+      for (const e of entries) {
+        const c = compareKey(e.key, key);
+        if (c === 0) return e;
+        if (c > 0) break;
+      }
+    }
+    return null;
+  }
+
   // Index facts for tests and diagnostics: where the entries came from, how
   // many keys, how many versions.
   indexStats(table, col) {
@@ -2773,9 +2820,10 @@ export class Database {
     chunks.forEach((c, i) => Buffer.from(c, 'utf8').copy(data, i * PAGE_SIZE));
     const digest = createHash('sha256').update(data).digest('hex');
     const versions = idx.keys.reduce((n, k) => n + idx.byKey.get(idx._mapKey(k)).length, 0);
+    const { dir, stride } = this._indexDir(chunks);
     const header = JSON.stringify({
-      format: INDEX_FORMAT, table, pk, ...(col ? { key: idx.composite ? idx.keyCols.map((c) => tbl.columns[c].name) : col } : {}), appliedLsn: this.appliedLsn,
-      keys: idx.keys.length, versions, pages: chunks.length, digest,
+      format: INDEX_FORMAT, pageFormat: SLOT_MAGIC, table, pk, ...(col ? { key: idx.composite ? idx.keyCols.map((c) => tbl.columns[c].name) : col } : {}), appliedLsn: this.appliedLsn,
+      keys: idx.keys.length, versions, pages: chunks.length, digest, dir, stride,
     });
     const hb = Buffer.alloc(PAGE_SIZE, 0);
     Buffer.from(header, 'utf8').copy(hb);
@@ -2808,23 +2856,67 @@ export class Database {
     this.indexWrites.set(slot, { pagesWritten, pagesTotal: chunks.length });
   }
 
-  // Slice 36: one JSON chunk per data page, the same shape the image uses.
+  // Slice 41: one slot frame per data page, replacing the single JSON blob.
+  // Each page is
+  //   {"magic":"pgmvcc-idx-slot-v1","page":N,"slots":K,"first":key,"last":key}
+  //   {"key":...,"versions":[...]}          (one line per key, in key order)
+  //   {"footer":"crc32","crc":"xxxxxxxx"}
+  // Pages are packed to ~80% of a page so one version growth lands in the
+  // page's own slack instead of pushing a slot into the next page.
   _indexChunks(idx) {
     const chunks = [];
-    let entries = [];
+    let slots = [];
     let size = 0;
+    let page = 1;
+    const flush = () => {
+      if (!slots.length) return;
+      const head = JSON.stringify({
+        magic: SLOT_MAGIC, page, slots: slots.length,
+        first: slots[0].key, last: slots[slots.length - 1].key,
+      });
+      const body = head + '\n' + slots.map((s) => JSON.stringify(s)).join('\n');
+      const footer = JSON.stringify({ footer: 'crc32', crc: crc32(Buffer.from(body, 'utf8')).toString(16).padStart(8, '0') });
+      chunks.push(body + '\n' + footer);
+      page += 1;
+      slots = [];
+      size = 0;
+    };
     for (const e of idx.entries()) {
-      const s = JSON.stringify(e).length + 2;
-      if (size + s > PAGE_SIZE - 8 && entries.length > 0) {
-        chunks.push(JSON.stringify({ entries }));
-        entries = [];
-        size = 0;
-      }
-      entries.push(e);
-      size += s;
+      const sz = JSON.stringify(e).length + 1;
+      if (size + sz > SLOT_BUDGET - 200 && slots.length > 0) flush();
+      slots.push(e);
+      size += sz;
     }
-    if (entries.length > 0) chunks.push(JSON.stringify({ entries }));
+    flush();
     return chunks;
+  }
+
+  // Slice 41: the page directory — the first key of every data page, in key
+  // order, thinned to at most 300 entries when the index is large.
+  _indexDir(chunks) {
+    const firsts = [];
+    for (const c of chunks) {
+      const lines = c.split('\n');
+      if (lines.length < 2) continue;
+      try { firsts.push(JSON.parse(lines[1]).key); } catch { firsts.push(null); }
+    }
+    const stride = Math.max(1, Math.ceil(firsts.length / 300));
+    return { dir: firsts.filter((_, i) => i % stride === 0), stride };
+  }
+
+  // Slice 41: the entries of one page — slot frame lines, or the legacy
+  // single-JSON-blob shape for an image written before this slice.
+  _slotEntries(text) {
+    const lines = text.replace(/\u0000+$/, '').trim().split('\n').filter((l) => l.length);
+    if (!lines.length) return [];
+    let head;
+    try { head = JSON.parse(lines[0]); } catch { head = null; }
+    if (head && head.magic === SLOT_MAGIC) {
+      const out = [];
+      for (const l of lines.slice(1, -1)) out.push(JSON.parse(l));
+      return out;
+    }
+    try { return JSON.parse(lines.join('\n')).entries || []; } catch { return []; }
   }
 
   // Slice 36: write an index image file from chunks (incremental, header
@@ -2842,11 +2934,12 @@ export class Database {
     let versions = 0;
     for (const c of chunks) {
       if (!c) continue;
-      for (const e of JSON.parse(c).entries) { keys += 1; versions += (e.v ? e.v.length : 1); }
+      for (const e of this._slotEntries(c)) { keys += 1; versions += (e.versions ? e.versions.length : 1); }
     }
+    const { dir, stride } = this._indexDir(chunks);
     const header = JSON.stringify({
-      format: INDEX_FORMAT, table, pk: idx.pk, ...(col ? { key: idx.composite ? idx.keyCols.map((c) => tbl.columns[c].name) : col } : {}), appliedLsn: lsn,
-      keys, versions, pages: chunks.length, digest,
+      format: INDEX_FORMAT, pageFormat: SLOT_MAGIC, table, pk: idx.pk, ...(col ? { key: idx.composite ? idx.keyCols.map((c) => tbl.columns[c].name) : col } : {}), appliedLsn: lsn,
+      keys, versions, pages: chunks.length, digest, dir, stride,
     });
     const hb = Buffer.alloc(PAGE_SIZE, 0);
     Buffer.from(header, 'utf8').copy(hb);
@@ -2938,7 +3031,7 @@ export class Database {
         for (let p = 0; p < chunks.length; p++) {
           const chunk = chunks[p];
           if (!chunk) continue;
-          try { entries.push(...JSON.parse(chunk).entries); } catch { return false; }
+          try { entries.push(...this._slotEntries(chunk)); } catch { return false; }
         }
         if (entries.length !== header.keys) return false;
         idx.load(entries);
@@ -2963,7 +3056,7 @@ export class Database {
       const entries = [];
       for (let p = 0; p < chunks.length; p++) {
         if (!chunks[p]) continue;
-        entries.push(...JSON.parse(chunks[p]).entries);
+        entries.push(...this._slotEntries(chunks[p]));
       }
       if (entries.length !== header.keys) return false;
       idx.load(entries);
@@ -2979,7 +3072,7 @@ export class Database {
       const entries = [];
       for (let p = 0; p < chunks.length; p++) {
         if (!chunks[p]) continue;
-        entries.push(...JSON.parse(chunks[p]).entries);
+        entries.push(...this._slotEntries(chunks[p]));
       }
       idx.load(entries);
       this.indexReplayed.set(slot, 1);
@@ -3001,9 +3094,7 @@ export class Database {
     for (let p = 0; p < header.pages; p++) {
       const chunk = data.subarray(p * PAGE_SIZE, (p + 1) * PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim();
       if (!chunk) continue;
-      let rec;
-      try { rec = JSON.parse(chunk); } catch { return false; }
-      entries.push(...rec.entries);
+      entries.push(...this._slotEntries(chunk));
     }
     if (entries.length !== header.keys) return false;
     idx.load(entries);

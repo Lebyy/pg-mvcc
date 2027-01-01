@@ -284,7 +284,14 @@ function indexCountOf(st, tbl) {
   if (cols.size === 1 && cols.has(pkName)) return { col: undefined, name: pkName };
   for (const key of tbl.secondary || []) {
     const names = key.split(',');
-    if ([...cols].every((c) => names.includes(c))) return { col: names.length === 1 ? names[0] : key, name: names[0] };
+    if (![...cols].every((c) => names.includes(c))) continue;
+    // the composite key is a prefix lookup, so its LEADING column must carry
+    // a real bound (=, <, <=, >, >=) — a predicate on a trailing column
+    // alone, or a `!=`-only predicate, leaves `range()` with no bound and
+    // would count nothing. Mirror `_plan`'s rule here.
+    const lead = where.find((p) => p.col === names[0] && p.op !== 'ne');
+    if (!lead) continue;
+    return { col: names.length === 1 ? names[0] : key, name: names[0] };
   }
   return null;
 }

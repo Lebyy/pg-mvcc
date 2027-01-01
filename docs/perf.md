@@ -579,6 +579,54 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 38 — composite-index `COUNT(*)` correctness (and the cost of falling back)
+
+Before: commit `c95eac0` (slice 37) — `indexCountOf` accepted a predicate on
+**any** column of a composite index, but `range()` needs a bound on the
+**leading** column. So on a `(g, n)` index, `SELECT COUNT(*) FROM t WHERE n = 5`
+and `SELECT COUNT(*) FROM t WHERE g != 3` took `'index-only'` and returned
+**0** while the heap held 1 and 18000 rows — a wrong count, fast.
+
+After: the working tree — `indexCountOf` mirrors `_plan`'s rule (a real bound
+`=, <, <=, >, >=` on the leading column), so those shapes fall back to the
+heap (`plan: 'seq'`) and return the right count; the leading-column shapes
+(`g = 3`, `g = 3 AND n = 33`) still report `'index-only'`.
+
+Method: each side in its **own Node process**, Node **v24.22.3**, arm64,
+macOS 27.2.1, `t (id INT PRIMARY KEY, g INT, n INT)` with `g = i % 10`,
+`CREATE INDEX ON t (g, n)` unless noted, 7 runs, **median**, timed region =
+one `db.query(...)` on a fresh database per run. `heapRows` = the row count of
+the same query as `SELECT id ...` (the oracle).
+
+| shape | N | before plan | after plan | before count | after count | heapRows | before ms | after ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `WHERE n = 5` (trailing only) | 20000 | index-only | **seq** | **0 (wrong)** | **1** | 1 | 0.07 | 1.02 |
+| `WHERE n = 5` (trailing only) | 50 | index-only | **seq** | **0 (wrong)** | **1** | 1 | 0.08 | 0.07 |
+| `WHERE g != 3` (`!=` only) | 20000 | index-only | **seq** | **0 (wrong)** | **18000** | 18000 | 0.07 | **1026.17** |
+| `WHERE g = 3` (leading) | 20000 | index-only | index-only | 2000 | 2000 | 2000 | 1.70 | 1.85 |
+| single `(g)` `WHERE g = 3` (control) | 20000 | index-only | index-only | 2000 | 2000 | 2000 | 0.58 | 0.59 |
+
+Reading the table honestly:
+
+- **The durable claim is the count, not the ms.** Two shapes that returned
+  `0` from the index now return the heap's answer (`1` and `18000`) because
+  they fall back to the seq scan. That is the slice.
+- **The `!=` row is the honest losing row, and it is a big one: 0.07 → 1026.17 ms**
+  at N=20000. The old number was fast only because it was wrong (it returned
+  0 rows for a predicate matching 18000). A `!=`-only predicate on a composite
+  index now scans the whole heap and sorts/aggregates the 18000 matching rows;
+  the single-column index has the same `!=` fallback (`_bound` yields no
+  bounds for `!=`), so this is the cost of the correct path, not a regression
+  introduced by the fix. A future slice could keep `!=` index-only by walking
+  every key except the excluded one.
+- **The trailing-column row is a smaller loss on ms (0.07 → 1.02 ms at
+  N=20000, a wash at N=50)** and a win on correctness (0 → 1).
+- **The leading-column rows are unchanged** (1.70 → 1.85 and 0.58 → 0.59,
+  both within noise) and still report `'index-only'`.
+- **What this does NOT claim:** no new plan value (still `'index-only'` /
+  `'seq'` / `'secondary-index'`), no `!=` index-only path, no covering-index
+  read beyond a bare `COUNT(*)`, no planner, no B-tree page format.
+
 ## Slice 37 — index-only `COUNT(*)`
 
 Before: commit `38e8d56` (slice 36) — `SELECT COUNT(*) FROM t` is a full heap

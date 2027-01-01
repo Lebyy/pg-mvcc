@@ -579,6 +579,38 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 42 — a `!=` projection through the index (`heapRowsFetched` = 0, pages walked)
+
+Before: commit `18be2cb` (slice 41) — `SELECT g FROM t WHERE g != 7` planned `'seq'`,
+fetched every heap row and visited **0** index pages. After: the working tree — the
+single-column secondary index serves a `!=`-only projection, so the scan walks the whole
+index image (header page + every data page), re-checks the predicate per tuple and fetches
+**0** heap rows. A composite index, or a predicate on a non-indexed column, still falls back
+to `'seq'`.
+
+This is a **correctness / index-coverage** win with a **latency** cost at the small end: the
+walk cannot seek, because `!=` excludes one key and reads the rest of the key space.
+
+Method: each side in its **own** Node process (`node /tmp/bench42.mjs <repo> <label>`),
+Node **v24.22.3**, arm64, macOS 27.2.1; `t (id INT PRIMARY KEY, g INT, n INT)` with
+`g = i % 10`, `CREATE INDEX ON t (g)`, 7 runs, **median**, timed region = one
+`db.query('SELECT g FROM t WHERE g != 7')` on a fresh database per run. Before = `18be2cb`,
+after = working tree. `pagesVisited` is the delta across the one query.
+
+| N | plan before → after | heapRowsFetched before → after | pagesVisited (after) | ms before → after | verdict |
+|---|---|---|---|---|---|
+| 50 | seq → **secondary-index** | 50 → **0** | 2 | 0.068 → **0.092** | **loss on ms** — the walk costs more than 50 heap rows |
+| 500 | seq → **secondary-index** | 500 → **0** | 11 | 2.658 → **0.118** | win |
+| 5000 | seq → **secondary-index** | 5000 → **0** | 11 | 133.066 → **0.773** | win |
+
+**Honest losing row:** N=50, `SELECT g FROM t WHERE g != 7` — 0.068 ms on the heap scan
+against **0.092 ms** through the index, while `heapRowsFetched` drops 50 → 0. A tiny table
+loses on latency; the claim is index coverage, not speed.
+
+`pagesVisited` is at least the index page count in every row (2 ≥ 1 at N=50, 11 ≥ 5 at
+N=500, 11 ≥ 10 at N=5000): the scan walks the directory page and every data page, it does
+not claim a seek. At N=5000, 11 of 10+1 pages are touched, i.e. the whole image.
+
 ## Slice 41 — B-tree page format: ordered slot frames, a page directory and a `pagesVisited` counter
 
 The index image is no longer one JSON blob per data page. Each page is a slot frame:

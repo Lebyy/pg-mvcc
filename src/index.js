@@ -1253,7 +1253,19 @@ class Snapshot {
         const first = names[0];
         // the leading column must be bounded (=, <, <=, >, >=), not just !=
         const lead = where.find((p) => p.col === first && p.op !== 'ne');
-        if (!lead) continue;
+        if (!lead) {
+          // slice 42: a single-column secondary index still serves a `!=`-only
+          // projection — the index holds every key, so the scan walks all of
+          // them (every page, no seek) and re-checks the predicate per tuple.
+          // Every predicate must be on that indexed column; a predicate on
+          // another column has no index to read. A composite index needs a
+          // real bound on the leading column, so `!=`-only there stays on
+          // the heap.
+          if (names.length === 1 && where.every((p) => p.col === first)) {
+            return { plan: 'secondary-index', column: first, key: cols, pk, neScan: true };
+          }
+          continue;
+        }
         // every leading column before the first non-equality predicate must
         // be an equality predicate (a full prefix lookup)
         let ok = true;
@@ -1316,6 +1328,10 @@ class Snapshot {
       // projection that only needs indexed columns never fetches a heap row.
       const primary = pk >= 0 ? this.db._index(table) : null;
       if (primary) primary._sync();
+      // slice 42: a `!=`-only scan has no bound, so it reads every page of
+      // the image; the walk is counted in `pagesVisited` (header directory
+      // page + each data page) instead of claiming a seek.
+      if (plan.neScan) this.db._walkIndexPages(table, plan.column);
       for (const { tuples } of this.db._index(table, plan.column).range(where)) {
         for (const t of tuples) {
           if (!this._visible(t)) continue;
@@ -2738,6 +2754,29 @@ export class Database {
   // secondary index on `col`).
   indexPath(table, col) {
     return join(this.dir, col ? `index-${table}-${col}.pages` : `index-${table}.pages`);
+  }
+
+  // Slice 42: walk every page of a single-column index image and count each
+  // page read in `pagesVisited`. This is the honest cost of a `!=` scan:
+  // the predicate excludes one key and the rest of the key space has to be
+  // read, so there is no directory seek to claim. Returns the page count.
+  _walkIndexPages(table, col) {
+    const path = this.indexPath(table, col);
+    let buf;
+    try { buf = readFileSync(path); } catch { return 0; }
+    if (buf.length < PAGE_SIZE) return 0;
+    this.pagesVisited += 1; // page 0: header + directory
+    let header;
+    try {
+      header = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
+    } catch { return 0; }
+    const pages = header.pages || 0;
+    for (let p = 0; p < pages; p++) {
+      const off = (p + 1) * PAGE_SIZE;
+      if (off + PAGE_SIZE > buf.length) break;
+      this.pagesVisited += 1;
+    }
+    return pages;
   }
 
   // Slice 41: read one key from the on-disk slot-frame image by binary

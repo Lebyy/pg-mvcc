@@ -377,9 +377,61 @@ harness was distorted by cross-module GC in slice 31). Reproduce with
 `node /tmp/bench32.mjs <before>/src/index.js <after>/src/index.js`; before
 worktree `git worktree add /tmp/pgmvcc-b8e1d12 b8e1d12`.
 
+
+## Slice 33 — index-ordered merge for a second sort key
+
+Shape: `t (id INT PRIMARY KEY, a INT, b INT)` with `N` rows, `a = i % G`
+(`G` distinct first keys), `b = (i * 7) % 97` (ties inside a key, so the
+second sort key really decides the order), `CREATE INDEX ON t (a)`.
+Query: `SELECT * FROM t ORDER BY a, b LIMIT 10` — `a` is the indexed first
+key, `b` the second. `before` = `b1001a5` (top-N heap over a full heap
+scan), `after` = the slice-33 working tree (index-ordered merge: read the
+`a` index in order, stream each `a` group sorted by `b`, stop at LIMIT).
+
+Metric: **index keys touched on `a`** (`indexStats('t','a').keyReads`
+delta) — the merge reads **one index key per first-key group entered**
+(here 1 when the first group already holds ≥ LIMIT rows); the heap path
+reads **0** index keys because it never touches the index, it scans all `N`
+heap rows and keeps a bounded heap of 10. So the table also reports the
+**heap rows scanned** to make the comparison honest. Each side runs in its
+**own Node process**, 7 timed runs, median; data built once per shape and
+copied per side. Node v24.22.3, arm64, macOS 27.2.1.
+
+| N | G | rows out | heap rows scanned | merge keys read | before ms | after ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | 100 | 10 | 1000 | 1 | 7.07 | 0.12 |
+| 5000 | 500 | 10 | 5000 | 1 | 178.79 | 0.43 |
+| 20000 | 2000 | 10 | 20000 | 1 | 973.43 | 1.71 |
+| **20000** | **1** | **10** | **20000** | **1** | **822.21** | **1469.93** |
+
+Reading the table honestly:
+
+- **The win is the skipped scan, not a key-read count**: the merge reads 1
+  index key and touches only the rows of the groups it needs (10 rows out
+  of 20000 at N=20000, G=2000), while the heap reads every row and keeps a
+  bounded heap. ms follows: 973 → 1.7 at N=20000.
+- **The last row is a real loss**: `G = 1` — one `a` group holds all
+  20000 rows, so the merge reads that one key and then **sorts the whole
+  group in memory** by `b` (20000 rows), while the top-N heap never sorts
+  more than `LIMIT` at a time: **822 → 1470 ms, the merge loses**. A
+  tie-heavy / one-group second key loses; the merge does not compare the
+  group size with `LIMIT`. (The metric row still reads 1 key vs 0, which is
+  exactly why the key-read metric alone is not the claim.)
+- No claim is made for a `DESC` first key, a NULL-bearing first key, a
+  non-indexed first key, a composite index, a `WHERE`, `GROUP BY` or
+  `DISTINCT`: each keeps its prior value and is asserted by name in
+  `test/slice33.test.mjs`.
+- No predicate merge, no WAL-logged index page writes, no partial-page
+  repair, no join ordering, no planner.
+
+Method notes: each side in its own process. Reproduce with
+`node /tmp/bench33.mjs <before>/src/index.js <after>/src/index.js`; before
+worktree `git worktree add /tmp/pgmvcc-b1001a5 b1001a5`.
+
 ## Reproducing
 
-- Bench scripts: `/tmp/bench32.mjs` (slice 32 key-read table, before `b8e1d12`
+- Bench scripts: `/tmp/bench33.mjs` (slice 33 key-read table, before `b1001a5`
+  vs after, each side in its own process), `/tmp/bench32.mjs` (slice 32 key-read table, before `b8e1d12`
   vs after, each side in its own process) and `/tmp/bench31.mjs` (slice 31 key-read table, before `504a07d`
   vs after, each side in its own process) and `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
   slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table) `/tmp/bench28.mjs`

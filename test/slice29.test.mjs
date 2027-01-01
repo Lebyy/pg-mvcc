@@ -136,8 +136,11 @@ test('slice 29: every out-of-shape ORDER BY keeps its previous path and explain 
   db.exec('CREATE INDEX ON t (v)');
   // a WHERE predicate: top-N heap, not the index
   assert.equal(db.explain("SELECT * FROM t WHERE v >= 'alpha' ORDER BY v LIMIT 3").order, 'top-n');
-  // a second sort key
-  assert.equal(db.explain('SELECT * FROM t ORDER BY v, n LIMIT 3').order, 'top-n');
+  // a second sort key: slice 29 had no merge, so this was the top-N heap.
+  // Slice 33 adds the index-ordered merge for exactly this shape, so the
+  // honest current value is 'index-limit-merge' (the single-key shapes
+  // below keep their own slice-29/30 values).
+  assert.equal(db.explain('SELECT * FROM t ORDER BY v, n LIMIT 3').order, 'index-limit-merge');
   // DISTINCT: the full sort, because dedupe can drop a prefix row
   assert.equal(db.explain('SELECT DISTINCT v FROM t ORDER BY v LIMIT 3').order, 'sort');
   // a join

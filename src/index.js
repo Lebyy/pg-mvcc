@@ -289,6 +289,43 @@ function indexOrderOf(st, tbl) {
   return { col, dir: st.order[0].dir, nulls: st.order[0].nulls };
 }
 
+// Slice 33: index-ordered merge for a SECOND sort key. Shape:
+// `ORDER BY <indexed a> [ASC|DESC], <b> [ASC|DESC] LIMIT n` with no WHERE,
+// no GROUP BY, no DISTINCT, no aggregate/expression projection, and a
+// single-column secondary index on `a`. The executor reads the index in `a`
+// order, streams the rows of each distinct `a` group sorted by `b` (then pk),
+// and stops once LIMIT rows are collected — so it never reads the whole key
+// list when the first group(s) fill the limit. `b` may be any column (it is
+// sorted inside the group in memory). Everything else keeps its prior value:
+// a predicate, DESC on the first key, a NULL key in the index, a composite
+// index, DISTINCT, grouping, or a non-indexed first key. That is deliberate
+// and tested by name; the merge is NOT a predicate merge and NOT a planner.
+function indexMergeOf(st, tbl) {
+  if (!st.order || st.order.length !== 2 || st.limit === null || st.distinct) return null;
+  if (st.where || st.groupBy) return null;
+  if (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr')) return null;
+  const unqual = (ref) => {
+    if (!ref.includes('.')) return ref;
+    const [q, c] = ref.split('.');
+    if (q !== (st.alias || st.table)) return null;
+    return c;
+  };
+  const a = unqual(st.order[0].col);
+  const b = unqual(st.order[1].col);
+  if (!a || !b) return null;
+  if (tbl.columns.findIndex((c) => c.name === a) < 0) return null;
+  if (tbl.columns.findIndex((c) => c.name === b) < 0) return null;
+  if (a === b) return null;
+  // only an ASC first key is merged; a DESC first key keeps the top-N heap
+  if (st.order[0].dir === 'DESC') return null;
+  // a NULL-bearing first key keeps its slice-30 cursor/top-N behaviour
+  if (!(tbl.secondary || []).includes(a)) return null;
+  return {
+    col: a, dir: st.order[0].dir, nulls: st.order[0].nulls,
+    col2: b, dir2: st.order[1].dir, nulls2: st.order[1].nulls,
+  };
+}
+
 // The output key that carries a DISTINCT ON column: the projection's output
 // name when the column was projected, otherwise the column name itself.
 function distinctKeyOf(row, col, st) {
@@ -1270,6 +1307,48 @@ class Snapshot {
     return out;
   }
 
+  // Slice 33: read the index in the first key's order, stream each distinct
+  // first-key group's rows sorted by the second key (ties on the primary
+  // key ascending — the same order compareItem + the sort tie-break give),
+  // and stop as soon as `limit` rows are collected. One index key is read
+  // per group entered, not the whole key list. Snapshot visibility and the
+  // newest-visible-version rule are decided per tuple, exactly as `_rows`.
+  _indexOrderedMerge(table, plan, limit) {
+    const tbl = this.db.tables.get(table);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    const idx = this.db._index(table, plan.col);
+    idx._sync();
+    // a NULL-bearing first key is not merged (indexMergeOf only passes the
+    // no-NULL case, and the NULL key sorts after the non-NULL run anyway)
+    if (idx.hasNull) return null;
+    const ci2 = tbl.columns.findIndex((c) => c.name === plan.col2);
+    const cmp2 = (x, y) => {
+      const c = compareItem(x.values[ci2], y.values[ci2], plan.dir2, plan.nulls2);
+      if (c !== 0) return c;
+      return pk >= 0 ? compare(x.values[pk], y.values[pk]) : 0;
+    };
+    const out = [];
+    const n = idx.keys.length;
+    for (let i = 0; i < n && out.length < limit; i++) {
+      idx.keyReads++;
+      const k = idx.keys[i];
+      const tuples = idx.byKey.get(idx._mapKey(k)) || [];
+      const visible = [];
+      for (const t of tuples) {
+        if (!this._visible(t)) continue;
+        if (pk >= 0 && tbl.tuples.some((u) => u !== t && u.table === table
+          && u.values[pk] === t.values[pk] && this._visible(u) && u.xmin > t.xmin)) continue;
+        visible.push(t);
+      }
+      visible.sort(cmp2);
+      for (const t of visible) {
+        if (out.length >= limit) break;
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
   _indexOrderedRows(table, col, dir, nulls, limit) {
     const tbl = this.db.tables.get(table);
     const pk = tbl.columns.findIndex((c) => c.pk);
@@ -1347,7 +1426,14 @@ class Snapshot {
     // an ordered secondary index can supply both the rows and their order
     // for the one shape it covers, so the heap read is skipped entirely
     const idxOrder = indexOrderOf(st, tbl);
-    const rows = idxOrder ? null : this._rows(st.table, st.where);
+    let idxMerge = idxOrder ? null : indexMergeOf(st, tbl);
+    if (idxMerge) {
+      // a NULL-bearing first key keeps its prior path (top-N heap / cursor)
+      const midx = this.db._index(st.table, idxMerge.col);
+      midx._sync();
+      if (midx.hasNull) idxMerge = null;
+    }
+    const rows = (idxOrder || idxMerge) ? null : this._rows(st.table, st.where);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
     if (grouped) return this._groupedQuery(tbl, rows, st);
     // plain SELECT: sort every surviving row, then limit — unless a LIMIT
@@ -1358,6 +1444,10 @@ class Snapshot {
     if (idxOrder) {
       // the ordered index read replaces both the heap read and the sort
       out = this._indexOrderedRows(st.table, idxOrder.col, idxOrder.dir, idxOrder.nulls, st.limit);
+    } else if (idxMerge) {
+      // slice 33: the merge reads the first key's index and streams each
+      // group by the second key; it stops at the LIMIT
+      out = this._indexOrderedMerge(st.table, idxMerge, st.limit);
     } else if (st.order) {
       for (const o of st.order) {
         o.col = unqual(o.col);
@@ -2581,6 +2671,16 @@ export class Database {
     }
     const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, where && where.length ? where : null);
     const idxOrder = st.join ? null : indexOrderOf(st, this.tables.get(st.table));
+    // slice 33: the two-key merge — its own distinct value, never a rename
+    // of index-limit-stream. Only when the merge actually runs (no join, no
+    // NULL key on the first key, ASC first key, single-column index).
+    const idxMerge = (!st.join && !idxOrder) ? indexMergeOf(st, this.tables.get(st.table)) : null;
+    let mergePath = null;
+    if (idxMerge) {
+      const midx = this._index(st.table, idxMerge.col);
+      midx._sync();
+      mergePath = midx.hasNull ? null : 'index-limit-merge';
+    }
     // the streaming cursor runs when the index carries no NULL key; any
     // NULL key (or a NULL placement the clause could need) keeps the
     // whole-key-list walk. The guard is the same O(1) hasNull the executor uses.
@@ -2602,7 +2702,7 @@ export class Database {
     return {
       plan: idxOrder ? 'secondary-index' : plan.plan,
       column: idxOrder ? idxOrder.col : plan.column,
-      order: orderPath || (usesTopN(st) ? 'top-n' : (st.order ? 'sort' : null)),
+      order: orderPath || mergePath || (usesTopN(st) ? 'top-n' : (st.order ? 'sort' : null)),
       join: joinSteps ? joinSteps[0] : null,
       joinKind: st.join ? st.join.kind : null,
       joinSteps,

@@ -149,7 +149,8 @@ test('slice 30: every named fallback still reaches its previous explain value', 
   seedClean(db);
   db.exec('CREATE INDEX ON t (v)');
   assert.equal(db.explain("SELECT * FROM t WHERE v >= 'alpha' ORDER BY v LIMIT 3").order, 'top-n');
-  assert.equal(db.explain('SELECT * FROM t ORDER BY v, n LIMIT 3').order, 'top-n');
+  // a second sort key now takes the slice-33 merge (slice 30 had no merge)
+  assert.equal(db.explain('SELECT * FROM t ORDER BY v, n LIMIT 3').order, 'index-limit-merge');
   assert.equal(db.explain('SELECT DISTINCT v FROM t ORDER BY v LIMIT 3').order, 'sort');
   assert.equal(db.explain('SELECT x.id AS a FROM t x JOIN t y ON x.n = y.n ORDER BY a LIMIT 2').order, 'top-n');
   assert.equal(db.explain('SELECT g, COUNT(*) AS c FROM t GROUP BY g ORDER BY c LIMIT 2').order, 'top-n');

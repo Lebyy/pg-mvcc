@@ -84,7 +84,9 @@ test('slice 34: every prior shape keeps its own explain value by name', () => {
   // DESC / non-indexed / WHERE / GROUP BY / DISTINCT / composite
   assert.equal(db.explain('SELECT * FROM g ORDER BY a DESC, b LIMIT 10').order, 'top-n');
   assert.equal(db.explain('SELECT * FROM g ORDER BY b, a LIMIT 10').order, 'top-n');
-  assert.equal(db.explain('SELECT * FROM g WHERE a > 0 ORDER BY a, b LIMIT 10').order, 'top-n');
+  // slice 35: a predicate on the indexed first key now merges
+  assert.equal(db.explain('SELECT * FROM g WHERE a > 0 ORDER BY a, b LIMIT 10').order, 'index-limit-merge');
+  assert.equal(db.explain('SELECT * FROM g WHERE b > 0 ORDER BY a, b LIMIT 10').order, 'top-n');
   assert.equal(db.explain('SELECT a, COUNT(*) FROM g GROUP BY a ORDER BY a LIMIT 10').order, 'top-n');
   assert.equal(db.explain('SELECT DISTINCT a, b FROM g ORDER BY a, b LIMIT 10').order, 'sort');
   db.exec('CREATE TABLE c (id INT PRIMARY KEY, a INT, b INT)');

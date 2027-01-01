@@ -60,7 +60,10 @@ test('slice 33: every named fallback keeps its prior value', () => {
   // non-indexed first key
   assert.equal(db.explain('SELECT * FROM t ORDER BY b, a LIMIT 5').order, 'top-n');
   // WHERE / GROUP BY / DISTINCT
-  assert.equal(db.explain('SELECT * FROM t WHERE a > 0 ORDER BY a, b LIMIT 5').order, 'top-n');
+  // slice 35: a predicate on the indexed first key now really merges; a
+  // predicate on another column still keeps the top-N heap
+  assert.equal(db.explain('SELECT * FROM t WHERE a > 0 ORDER BY a, b LIMIT 5').order, 'index-limit-merge');
+  assert.equal(db.explain('SELECT * FROM t WHERE b > 0 ORDER BY a, b LIMIT 5').order, 'top-n');
   assert.equal(db.explain('SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY a LIMIT 5').order, 'top-n');
   assert.equal(db.explain('SELECT DISTINCT a, b FROM t ORDER BY a, b LIMIT 5').order, 'sort');
   // a NULL-bearing index still reports its own slice-30 value

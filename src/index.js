@@ -302,7 +302,7 @@ function indexOrderOf(st, tbl) {
 // and tested by name; the merge is NOT a predicate merge and NOT a planner.
 function indexMergeOf(st, tbl) {
   if (!st.order || st.order.length !== 2 || st.limit === null || st.distinct) return null;
-  if (st.where || st.groupBy) return null;
+  if (st.groupBy) return null;
   if (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr')) return null;
   const unqual = (ref) => {
     if (!ref.includes('.')) return ref;
@@ -320,10 +320,42 @@ function indexMergeOf(st, tbl) {
   if (st.order[0].dir === 'DESC') return null;
   // a NULL-bearing first key keeps its slice-30 cursor/top-N behaviour
   if (!(tbl.secondary || []).includes(a)) return null;
+  // slice 35: a predicate on the first key narrows the merge to a key range;
+  // any predicate on another column is not merged (it needs the heap filter)
+  if (st.where) {
+    if (st.where.some((p) => p.col !== a)) return null;
+  }
   return {
     col: a, dir: st.order[0].dir, nulls: st.order[0].nulls,
     col2: b, dir2: st.order[1].dir, nulls2: st.order[1].nulls,
+    where: st.where || null,
   };
+}
+
+// Slice 35: the keys the merge may read, in index order, narrowed to the
+// predicate range when the first key carries one. The bounds come from the
+// same compare-based _bound the slice-28 index range uses; a NULL key is
+// never inside a bounded range (it is sorted last and the merge declines a
+// NULL-bearing index anyway). The lookahead for the slice-34 group-size
+// decision reads the FIRST key of THIS range, not the first key of the index.
+function mergeRangeKeys(idx, plan) {
+  if (!plan.where) return idx.keys;
+  const { low, high } = idx._bound(plan.where, plan.col, null, null);
+  const out = [];
+  for (const k of idx.keys) {
+    if (k === null || k === undefined) continue;
+    if (low !== null && compare(k, low) < 0) continue;
+    if (high !== null && compare(k, high) > 0) continue;
+    out.push(k);
+  }
+  return out;
+}
+
+function mergeFirstGroupExceeds(idx, limit, plan, factor = MERGE_GROUP_FACTOR) {
+  const keys = mergeRangeKeys(idx, plan);
+  if (!keys.length) return false;
+  const first = idx.byKey.get(idx._mapKey(keys[0])) || [];
+  return first.length > factor * limit;
 }
 
 // Slice 34: the group-size-vs-LIMIT decision. The merge's win is the skipped
@@ -337,12 +369,6 @@ function indexMergeOf(st, tbl) {
 // first key's tuple count straight from the in-memory key map; it does not
 // walk the cursor, so it is not counted as a key read.
 const MERGE_GROUP_FACTOR = 2;
-
-function mergeFirstGroupExceeds(idx, limit, factor = MERGE_GROUP_FACTOR) {
-  if (!idx.keys.length) return false;
-  const first = idx.byKey.get(idx._mapKey(idx.keys[0])) || [];
-  return first.length > factor * limit;
-}
 
 // The output key that carries a DISTINCT ON column: the projection's output
 // name when the column was projected, otherwise the column name itself.
@@ -1347,10 +1373,10 @@ class Snapshot {
       return pk >= 0 ? compare(x.values[pk], y.values[pk]) : 0;
     };
     const out = [];
-    const n = idx.keys.length;
-    for (let i = 0; i < n && out.length < limit; i++) {
+    const keys = mergeRangeKeys(idx, plan);
+    for (let i = 0; i < keys.length && out.length < limit; i++) {
       idx.keyReads++;
-      const k = idx.keys[i];
+      const k = keys[i];
       const tuples = idx.byKey.get(idx._mapKey(k)) || [];
       const visible = [];
       for (const t of tuples) {
@@ -1453,7 +1479,7 @@ class Snapshot {
       if (midx.hasNull) idxMerge = null;
       // slice 34: decline the merge when the first group alone is larger
       // than the bound relative to LIMIT (it would sort that whole group)
-      else if (mergeFirstGroupExceeds(midx, st.limit)) idxMerge = null;
+      else if (mergeFirstGroupExceeds(midx, st.limit, idxMerge)) idxMerge = null;
     }
     const rows = (idxOrder || idxMerge) ? null : this._rows(st.table, st.where);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
@@ -2702,7 +2728,7 @@ export class Database {
     if (idxMerge) {
       const midx = this._index(st.table, idxMerge.col);
       midx._sync();
-      mergePath = (midx.hasNull || mergeFirstGroupExceeds(midx, st.limit))
+      mergePath = (midx.hasNull || mergeFirstGroupExceeds(midx, st.limit, idxMerge))
         ? null : 'index-limit-merge';
     }
     // the streaming cursor runs when the index carries no NULL key; any

@@ -517,3 +517,64 @@ Reading the table honestly:
   (`'sort'`).
 - The bound `MERGE_GROUP_FACTOR = 2` is a chosen, justified constant, not
   a measured optimum; no claim is made that 2 is the best cut-off.
+
+## Slice 35 — index-ordered merge for a predicate on the first key
+
+Shape: same fixture as slices 33/34 — `t (id INT PRIMARY KEY, a INT, b INT)`,
+`N` rows, `a = i % G`, `b = (i * 7) % 97`, `CREATE INDEX ON t (a)`,
+`SELECT * FROM t WHERE <predicate on a> ORDER BY a, b LIMIT <n>`. `before` =
+`455d957` (slice 34: no predicate merge, so the shape falls to the top-N heap
+over a full heap scan); `after` = the slice-35 working tree (the merge reads
+only the keys inside the predicate range, in order, and stops at LIMIT).
+Metric: **index keys touched** (`indexStats('t','a').keyReads` delta) and
+**heap rows scanned** (`db.heapRowsScanned` delta). Each side in its **own
+Node process**, 7 timed runs, median; data built once per shape and copied per
+side. Node v24.22.3, arm64, macOS 27.2.1.
+
+| shape | N | G | where | limit | plan after | rows | keys | heap rows | before ms | after ms |
+|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|
+| narrow range | 1000 | 100 | `a >= 10 AND a <= 19` | 10 | merge | 10 | 1 | 0 | 0.92 | 0.09 |
+| narrow range | 5000 | 500 | `a >= 10 AND a <= 19` | 10 | merge | 10 | 1 | 0 | 3.20 | 0.48 |
+| narrow range | 20000 | 2000 | `a >= 10 AND a <= 19` | 10 | merge | 10 | 1 | 0 | 10.97 | 1.20 |
+| equality | 20000 | 2000 | `a = 5` | 10 | merge | 10 | 1 | 0 | 1.12 | 1.08 |
+| **G = 1 decline** | **20000** | **1** | **`a = 0`** | **10** | **top-n (declined)** | **10** | **0** | **20000** | **854.00** | **897.98** |
+| wide range, small LIMIT | 20000 | 2000 | `a >= 0` | 10 | merge | 10 | 1 | 0 | 822.50 | 1.13 |
+| **wide range, LIMIT = N** | **20000** | **2000** | **`a >= 0`** | **20000** | **merge** | **20000** | **2000** | **0** | **823.31** | **956.30** |
+
+The same slice-33/34 fixture re-run with no predicate (before `455d957`, after
+slice 35), to show the older rows did not regress:
+
+| N | G | rows out | plan | keys read | heap rows scanned | before ms | after ms |
+|---:|---:|---:|---|---:|---:|---:|---:|
+| 1000 | 100 | 10 | merge | 1 | 0 | 0.08 | 0.08 |
+| 5000 | 500 | 10 | merge | 1 | 0 | 0.29 | 0.31 |
+| 20000 | 2000 | 10 | merge | 1 | 0 | 1.06 | 1.11 |
+| **20000** | **1** | **10** | **top-n (declined)** | **0** | **20000** | **700.64** | **675.38** |
+
+Reading the table honestly:
+
+- **The predicate is now bounded, and the win is the skipped heap scan.**
+  With a narrow range the merge reads **1** index key (the first group in
+  range already fills LIMIT 10) and **0** heap rows, where slice 34 read 0
+  index keys and scanned all N heap rows: 10.97 → 1.20 ms at N=20000, and
+  the wide-range `a >= 0` row drops from 822.50 to 1.13 ms because the
+  merge no longer starts from the index's first key when the range says
+  otherwise.
+- **The G = 1 decline still applies, now to the first group OF THE RANGE.**
+  `a = 0` with one group of 20000 rows is declined to `'top-n'` (0 keys,
+  heap scanned) exactly as in slice 34; the lookahead reads the first key
+  of the predicate range, not the first key of the index. ms on that row is
+  noise (854 → 898) — the claim is the plan, not the ms.
+- **The wide range with `LIMIT = N` is a loss on ms, not on keys.** When
+  the LIMIT asks for every row in the range, the merge still walks all
+  2000 keys and sorts each group by `b` in memory, which is more work than
+  the heap's bounded sort (823.31 → 956.30 ms). It is honest to say so: the
+  merge is a win when the LIMIT is small relative to the range, and a loss
+  when the LIMIT asks for most of the range. `keys` 2000 vs 0 also shows
+  the index work the merge does when it cannot stop early.
+- **Equality on `a = 5` is a wash on ms** (1.12 → 1.08) because the whole
+  range is one group of 10 rows — the merge and the heap both do a bounded
+  amount of work; the plan value changes to `'index-limit-merge'` and the
+  heap scan is skipped, but no ms win is claimed there.
+- No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
+  shape reports `'top-n'`. The five/six order values are unchanged.

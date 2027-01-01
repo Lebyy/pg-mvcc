@@ -324,9 +324,63 @@ process. Reproduce with `node /tmp/bench31.mjs <before>/src/index.js
 <after>/src/index.js`; before worktree `git worktree add /tmp/pgmvcc-504a07d
 504a07d`.
 
+
+## Slice 32 — index-driven join on step 2 of a three-table chain
+
+Shape: `a (id INT PRIMARY KEY, k INT)` with `N` rows (`a.k = i % M`),
+`b (id INT PRIMARY KEY, k INT)` with `M` rows (one per key), and
+`c (id INT PRIMARY KEY, k INT, note TEXT)` with `M` rows (one per key),
+`CREATE INDEX ON c (k)`. Query:
+`SELECT * FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k` — step 1 yields
+exactly `N` accumulated rows (one `b` row per `a` row), step 2 joins `c`.
+`M = N/5`.
+
+Metric: **index keys touched on the probed third table**
+(`indexStats('c','k').keyReads` delta) — the step-2 probe reads one index
+key per accumulated row (`N`). The step-2 nested loop (before) reads **0**
+index keys because it scans the whole third table (`M` rows) for every
+accumulated row. So the comparison is **third-table rows scanned per
+accumulated row vs index keys probed**: the loop touches `M` heap rows per
+row, the probe touches `N` index keys total. `before` = `b8e1d12` (step 2
+nested loop), `after` = the slice-32 working tree. Each side runs in **its
+own Node process** (module + GC isolation), 7 timed runs, median; data built
+once per shape and copied per side. Node v24.22.3, arm64, macOS 27.2.1.
+
+| N | M | rows | loop: third rows per accumulated row | probe: index keys read | before ms | after ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 40 | 200 | 40 | 200 | 1.62 | 1.34 |
+| 1000 | 200 | 1000 | 200 | 1000 | 17.97 | 12.28 |
+| 5000 | 1000 | 5000 | 1000 | 5000 | 186.21 | 145.14 |
+| 20000 | 4000 | 20000 | 4000 | 20000 | 2560.34 | 2271.75 |
+| **200** | **1** | **200** | **1** | **200** | **0.33** | **0.34** |
+
+Reading the table honestly:
+
+- The probe reads **one index key per accumulated row** (200 / 1000 / 5000 /
+  20000) and never walks the third table. That is the claim: the third
+  side is reached by index key, not by a full scan per accumulated row.
+- **The last row is a loss on the metric**: `M = 1`, selectivity 1 — the
+  nested loop scans **1** third-table row per accumulated row while the
+  probe reads **200** index keys. A small third table loses; the probe does
+  not check how big the third side is. (ms is 0.33 vs 0.34, noise.)
+- **ms is not a blanket win**: `N=200/1000/5000` are modest
+  (1.34 vs 1.62, 12.28 vs 17.97, 145 vs 186) and `N=20000` is 2272 vs 2560
+  — the nested loop's `M`-row scan per accumulated row is itself an
+  in-memory array walk, so the probe's win is in **keys touched** and in
+  avoiding the `M`×`N` row scan, not a dramatic ms speedup.
+- No claim is made for a composite index on the third table, a
+  non-equality `ON`, a `CROSS` step, or a fourth table: those keep
+  `'nested-loop'` / the named error and read no index keys.
+
+Method notes: each side in its own process (the interleaved single-process
+harness was distorted by cross-module GC in slice 31). Reproduce with
+`node /tmp/bench32.mjs <before>/src/index.js <after>/src/index.js`; before
+worktree `git worktree add /tmp/pgmvcc-b8e1d12 b8e1d12`.
+
 ## Reproducing
 
-- Bench scripts: `/tmp/bench31.mjs` (slice 31 key-read table, before `504a07d`
+- Bench scripts: `/tmp/bench32.mjs` (slice 32 key-read table, before `b8e1d12`
+  vs after, each side in its own process) and `/tmp/bench31.mjs` (slice 31 key-read table, before `504a07d`
   vs after, each side in its own process) and `/tmp/bench25b.mjs` (slice 25 table), `/tmp/bench26.mjs` (interleaved
   slice 26 table) and `/tmp/bench27.mjs` (interleaved slice 27 table) `/tmp/bench28.mjs`
   (interleaved slice 28 table) and `/tmp/bench29.mjs` (slice 29 key-read
@@ -339,6 +393,7 @@ process. Reproduce with `node /tmp/bench31.mjs <before>/src/index.js
   `git worktree add /tmp/pgmvcc-0d73eca 0d73eca` and
   `git worktree add /tmp/pgmvcc-e310c49 e310c49` and
   `git worktree add /tmp/pgmvcc-4a247dc 4a247dc` and
-  `git worktree add /tmp/pgmvcc-504a07d 504a07d`.
+  `git worktree add /tmp/pgmvcc-504a07d 504a07d` and
+  `git worktree add /tmp/pgmvcc-b8e1d12 b8e1d12`.
 - Node version: v24.22.3 (`node --version`); numbers vary ±10% run to run on this machine,
   which is why the deltas above are read as noise unless they are large and consistent.

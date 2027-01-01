@@ -137,25 +137,77 @@ function addedOnColumn(db, st, j) {
   return s0 === 'new' ? parts[0].col : parts[1].col;
 }
 
-// The column a first join step can probe through a single-column secondary
-// index on the right side, or null when it must hash or loop instead.
+// The column a join step can probe through a single-column secondary index
+// on the right side, or null when it must hash or loop instead.
 function indexProbeColumn(db, st, j) {
   const col = addedOnColumn(db, st, j);
   if (!col) return null;
   return secondarySingleColumn(db.tables.get(j.table), col) ? col : null;
 }
 
+// Slice 32: the same question for a LATER step of a chain. The new side is
+// j.alias || j.table; the other side of the ON equality may be any earlier
+// table, so a qualified ref must name the new side or an earlier side, and an
+// unqualified ref is resolved by which table owns the column (ambiguous when
+// both do -> null, fall back to the nested loop). Returns the added column
+// name when the new side's column carries a single-column secondary index.
+function chainStepAddedColumn(db, st, joins, stepIndex) {
+  const j = joins[stepIndex];
+  if (!j || !j.on) return null;
+  const newQual = j.alias || j.table;
+  const rt = db.tables.get(j.table);
+  if (!rt) return null;
+  const earlierQuals = [st.alias || st.table];
+  for (let k = 0; k < stepIndex; k++) earlierQuals.push(joins[k].alias || joins[k].table);
+  const earlierTables = [db.tables.get(st.table)];
+  for (let k = 0; k < stepIndex; k++) earlierTables.push(db.tables.get(joins[k].table));
+  const parts = j.on.map((raw) => {
+    const i = raw.indexOf('.');
+    return i >= 0 ? { qual: raw.slice(0, i), col: raw.slice(i + 1) } : { qual: null, col: raw };
+  });
+  const sideOf = (p) => {
+    if (p.qual !== null) {
+      if (p.qual === newQual) return 'new';
+      return earlierQuals.includes(p.qual) ? 'old' : null;
+    }
+    const inR = rt.columns.some((c) => c.name === p.col);
+    const inEarlier = earlierTables.some((t) => t && t.columns.some((c) => c.name === p.col));
+    if (inR && !inEarlier) return 'new';
+    if (inEarlier && !inR) return 'old';
+    return null;
+  };
+  const s0 = sideOf(parts[0]);
+  const s1 = sideOf(parts[1]);
+  if (s0 === null || s1 === null || s0 === s1) return null;
+  return s0 === 'new' ? parts[0].col : parts[1].col;
+}
+
+// The column a step can probe through a single-column secondary index on its
+// added (right) side: step 0 via the two-table resolver, later steps via the
+// chain resolver. null means the step keeps its prior plan value.
+function stepProbeColumn(db, st, joins, stepIndex) {
+  const j = joins[stepIndex];
+  if (!j || j.kind === 'cross' || !j.on) return null;
+  const col = stepIndex === 0
+    ? addedOnColumn(db, st, j)
+    : chainStepAddedColumn(db, st, joins, stepIndex);
+  if (!col) return null;
+  const tbl = db.tables.get(j.table);
+  return secondarySingleColumn(tbl, col) ? col : null;
+}
+
 function joinPlanOf(st, db) {
   const joins = st.joins && st.joins.length ? st.joins : (st.join ? [st.join] : []);
   return joins.map((j, i) => {
-    if (i !== 0 || j.kind === 'cross' || !j.on) return 'nested-loop';
-    // slice 31: index-driven join on the first step. When the added (right)
-    // side's equality column carries a single-column secondary index, the
-    // executor probes that index once per accumulated row instead of scanning
-    // the right table. It is a distinct plan value so it is never confused
-    // with the hash join or the nested loop.
-    if (db && indexProbeColumn(db, st, j)) return 'index-nested-loop';
-    return 'hash';
+    if (j.kind === 'cross' || !j.on) return 'nested-loop';
+    // slice 31/32: index-driven join when the added (right) side's equality
+    // column carries a single-column secondary index — the executor probes
+    // that index once per accumulated row instead of scanning the right
+    // table. It is a distinct plan value so it is never confused with the
+    // hash join or the nested loop. Step 0 is hash when not probed; every
+    // later step is nested-loop when not probed.
+    if (db && stepProbeColumn(db, st, joins, i)) return 'index-nested-loop';
+    return i === 0 ? 'hash' : 'nested-loop';
   });
 }
 
@@ -1421,18 +1473,17 @@ class Snapshot {
       }
       const earlier = aIsNew ? b : a;
       const added = aIsNew ? a : b;
-      // slice 31: a first step whose added column carries a single-column
-      // secondary index probes that index per accumulated row. Only step 0:
-      // a later step of a chain stays the nested loop, and a composite index
-      // is not probed by this path.
-      const indexCol = i === 1 && secondarySingleColumn(side.tbl, side.tbl.columns[added.idx].name)
+      // slice 31/32: a step whose added column carries a single-column
+      // secondary index probes that index per accumulated row. Step 0 and
+      // step 1 (the second join) both do; a composite index is not probed.
+      const indexCol = secondarySingleColumn(side.tbl, side.tbl.columns[added.idx].name)
         ? side.tbl.columns[added.idx].name : null;
       return { earlier, added, indexCol };
     });
-    // the first join step's index probe flag lives on the side object so the
+    // each join step's index probe flag lives on the side object so the
     // executor and joinPlanOf agree on when it applies (same predicate)
     for (let i = 1; i < sides.length; i++) {
-      sides[i].onIndex = i === 1 && keys[i] !== null && keys[i].indexCol !== null;
+      sides[i].onIndex = keys[i] !== null && keys[i].indexCol !== null;
       sides[i].indexCol = sides[i].onIndex ? keys[i].indexCol : null;
     }
     // nested loop, left-deep: accumulate the joined rows stage by stage
@@ -1443,7 +1494,7 @@ class Snapshot {
       // the index probe reads the right side's tuples straight from the
       // index, so it does not need the full scan for an INNER/LEFT first
       // step; RIGHT/FULL still need the unmatched rows from the scan.
-      const probeOnly = i === 1 && side.onIndex && (side.kind === 'inner' || side.kind === 'left');
+      const probeOnly = i >= 1 && side.onIndex && (side.kind === 'inner' || side.kind === 'left');
       const rows = probeOnly ? null : this._rows(side.table, scanWhere);
       if (i === 0) {
         joined = rows.map((t) => ({ [side.qual]: t }));
@@ -1459,8 +1510,8 @@ class Snapshot {
       }
       const { earlier, added } = keys[i];
       const keyVal = (row) => (row[earlier.side.qual] ? row[earlier.side.qual].values[earlier.idx] : null);
-      if (i === 1 && side.onIndex) {
-        // index-driven join (slice 31): probe the right side's single-column
+      if (i >= 1 && side.onIndex) {
+        // index-driven join (slice 31/32): probe the right side's single-column
         // secondary index once per accumulated row, instead of scanning the
         // whole right table. The index only narrows which tuples to look at;
         // visibility and the newest-visible-version rule are still checked

@@ -260,6 +260,35 @@ function topN(rows, k, cmp) {
   return heap.map((e) => e.row);
 }
 
+// Slice 37: index-only COUNT(*). Shape: a single-table SELECT whose every
+// projection is COUNT(*) (no GROUP BY, HAVING, DISTINCT, ORDER BY or LIMIT),
+// with either no WHERE or a WHERE whose predicates all sit on ONE indexed
+// column — the primary key, or the single-column secondary index. The count
+// is then taken from the index version chains (the same snapshot visibility
+// and newest-visible-version rule the heap scan applies), so the heap is
+// never read. Anything else (COUNT(col), SUM/MIN/MAX/AVG, GROUP BY, an
+// unindexed predicate, a join, an expression) keeps its prior plan.
+function indexCountOf(st, tbl) {
+  if (st.join || st.groupBy || st.distinct || st.having || st.order || st.limit !== null) return null;
+  if (!st.projections || !st.projections.length) return null;
+  if (!st.projections.every((p) => p.kind === 'agg' && p.fn === 'COUNT' && p.col === null)) return null;
+  const pk = tbl.columns.findIndex((c) => c.pk);
+  if (pk < 0) return null;
+  const pkName = tbl.columns[pk].name;
+  const where = st.where && st.where.length ? st.where : null;
+  if (!where) return { col: undefined, name: pkName };
+  const cols = new Set(where.map((p) => p.col));
+  for (const c of cols) {
+    if (tbl.columns.findIndex((x) => x.name === c) < 0) throw new Error(`no such column: ${c}`);
+  }
+  if (cols.size === 1 && cols.has(pkName)) return { col: undefined, name: pkName };
+  for (const key of tbl.secondary || []) {
+    const names = key.split(',');
+    if ([...cols].every((c) => names.includes(c))) return { col: names.length === 1 ? names[0] : key, name: names[0] };
+  }
+  return null;
+}
+
 // Does this ORDER BY need the full sort before LIMIT? DISTINCT (plain or ON)
 // dedupes the sorted rows, so it can drop rows the prefix would have kept;
 // without DISTINCT the LIMIT is a pure prefix and a bounded heap is exact.
@@ -1289,6 +1318,53 @@ class Snapshot {
     }
     return out;
   }
+  // Slice 37: count visible rows from the index only. Walks the key chains
+  // inside the predicate range (or every key when there is no WHERE) and
+  // applies the same visibility + newest-visible-version rules as `_rows`;
+  // the heap tuple list is never touched and `heapRowsScanned` does not move.
+  // One key read is counted per key entered, like the ordered cursor.
+  _indexCount(table, col, where) {
+    const tbl = this.db.tables.get(table);
+    const pk = tbl.columns.findIndex((c) => c.pk);
+    const idx = this.db._index(table, col);
+    idx._sync();
+    const range = where
+      ? idx.range(where)
+      : idx.keys.map((k) => ({ key: k, tuples: idx.byKey.get(idx._mapKey(k)) }));
+    // the key range is only a bound; the predicates are re-checked on the
+    // tuple's own values exactly as `_rows` does (a `>` bound is inclusive
+    // in `_bound`, and a range on the leading key can leave a predicate on
+    // another indexed column unsatisfied).
+    const matches = (t) => !where || where.every((p) => {
+      const ci = tbl.columns.findIndex((c) => c.name === p.col);
+      return matchPredicate(t.values[ci], p);
+    });
+    // A secondary-index key chain holds one entry per row that ever had that
+    // key, so "newest visible version" cannot be decided inside the chain: a
+    // row whose key changed leaves its old version here and its new one in
+    // another chain. The primary-key index chain (also in memory, one map
+    // lookup per tuple) holds every version of the row, so the same rule the
+    // heap scan applies is answered from the index without reading the heap.
+    const primary = col === undefined ? null : this.db._index(table);
+    if (primary) primary._sync();
+    let count = 0;
+    for (const { tuples } of range) {
+      idx.keyReads++;
+      for (const t of tuples) {
+        if (!this._visible(t)) continue;
+        if (!matches(t)) continue;
+        if (pk >= 0) {
+          if (primary) {
+            const chain = primary.byKey.get(primary._mapKey(t.values[pk])) || [];
+            if (!this._visibleVersion(chain, pk, t)) continue;
+          } else if (!this._visibleVersion(tuples, pk, t)) continue;
+        }
+        count++;
+      }
+    }
+    return count;
+  }
+
   _visible(t) {
     // a tuple is visible only when its creating transaction is COMMITTED and
     // its xmin precedes this snapshot; an in-flight insert (xmin >= xid) is not
@@ -1480,6 +1556,14 @@ class Snapshot {
       // slice 34: decline the merge when the first group alone is larger
       // than the bound relative to LIMIT (it would sort that whole group)
       else if (mergeFirstGroupExceeds(midx, st.limit, idxMerge)) idxMerge = null;
+    }
+    // slice 37: an index-only COUNT(*) never reads the heap at all
+    const idxCount = indexCountOf(st, tbl);
+    if (idxCount) {
+      const c = this._indexCount(st.table, idxCount.col, st.where && st.where.length ? st.where : null);
+      const row = {};
+      for (const p of st.projections) row[p.out] = c;
+      return [row];
     }
     const rows = (idxOrder || idxMerge) ? null : this._rows(st.table, st.where);
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
@@ -2912,6 +2996,9 @@ export class Database {
       if (lt) for (const w of where) if (!lt.columns.some((c) => c.name === w.col)) throw new Error(`no such column: ${w.col}`);
     }
     const plan = new Snapshot(this, this.nextXid, this.committed)._plan(st.table, where && where.length ? where : null);
+    // slice 37: an index-only COUNT(*) reports its own plan value; no other
+    // aggregate shape changes value.
+    const idxCount = st.join ? null : indexCountOf(st, this.tables.get(st.table));
     const idxOrder = st.join ? null : indexOrderOf(st, this.tables.get(st.table));
     // slice 33: the two-key merge — its own distinct value, never a rename
     // of index-limit-stream. Only when the merge actually runs (no join, no
@@ -2943,8 +3030,8 @@ export class Database {
     // built on the smaller side, slice 26 hashes the right side again
     const builtSide = build.buildSide === null ? null : 'right';
     return {
-      plan: idxOrder ? 'secondary-index' : plan.plan,
-      column: idxOrder ? idxOrder.col : plan.column,
+      plan: idxCount ? 'index-only' : (idxOrder ? 'secondary-index' : plan.plan),
+      column: idxCount ? idxCount.name : (idxOrder ? idxOrder.col : plan.column),
       order: orderPath || mergePath || (usesTopN(st) ? 'top-n' : (st.order ? 'sort' : null)),
       join: joinSteps ? joinSteps[0] : null,
       joinKind: st.join ? st.join.kind : null,

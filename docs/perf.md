@@ -579,6 +579,61 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 37 — index-only `COUNT(*)`
+
+Before: commit `38e8d56` (slice 36) — `SELECT COUNT(*) FROM t` is a full heap
+seq scan (`plan: 'seq'`); a `COUNT(*)` with a predicate on an indexed column
+still reads the heap (`plan: 'secondary-index'` / `'index'`).
+
+After: the working tree — the count is taken from the index version chains
+with the same snapshot visibility and newest-visible-version rules the heap
+scan applies, so the heap tuple list is never touched and
+`heapRowsScanned` does not move. `explain().plan` reports a new value
+`'index-only'` for exactly this shape; every other aggregate shape keeps its
+prior value.
+
+Method: each side in its **own Node process**, Node **v24.22.3**, arm64,
+macOS 27.2.1, `t (id INT PRIMARY KEY, g INT, n INT)` with `g = i % 10` and a
+single-column index on `g`, 7 runs, **median**. Timed region = one
+`db.query(...)` on a fresh database per run. `N = 20000` unless noted.
+`keys` = `indexStats('t', 'g').keyReads` delta.
+
+| shape | N | before plan | after plan | before ms | after ms | after keys |
+| --- | --- | --- | --- | --- | --- | --- |
+| whole-table `COUNT(*)` | 20000 | seq | **index-only** | 965.64 | **1.33** | 0 (PK keys) |
+| PK range `id BETWEEN 100 AND 199` | 20000 | index | **index-only** | 0.37 | 0.36 | 0 |
+| secondary `g = 7` | 20000 | secondary-index | **index-only** | 221.41 | **0.61** | 1 |
+| secondary `g >= 8` | 20000 | secondary-index | **index-only** | 442.42 | **2.03** | 2 |
+| **tiny table `COUNT(*)` (losing row)** | **50** | seq | index-only | **0.07** | **0.16** | 0 |
+| **tiny table secondary `g = 7`** | **50** | secondary-index | index-only | **0.07** | **0.16** | 1 |
+| control: unindexed `WHERE n = 3` | 20000 | seq | seq | 0.72 | 1.02 | 0 |
+
+Reading the table honestly:
+
+- **The durable claim is the plan value and the heap-read counter, not the
+  ms.** The whole-table count goes `seq` → `index-only` with
+  `heapRowsScanned` delta 0, the secondary-index counts go
+  `secondary-index` → `index-only` with 1 or 2 index keys read instead of a
+  heap scan, and the control keeps `seq` and its prior ms.
+- **The two tiny-table rows are losses and are reported as such.** At N=50
+  the count is already 0.07 ms on the heap, and building the index count
+  path's per-key work (a chain walk plus the primary-chain lookup for each
+  secondary tuple) makes it **0.16 ms** — roughly 2x slower on a table small
+  enough that the heap scan is a handful of tuples. The win appears once the
+  table is large enough for the heap scan to dominate (N=20000: 965.64 →
+  1.33 ms for the whole table).
+- **The PK range row is a wash on ms** (0.37 → 0.36): the pre-change path
+  already read the PK index for the range, so the plan value changes but the
+  timing does not.
+- **What this does NOT claim:** no covering-index-only read beyond
+  `COUNT(*)` (a `SELECT` of any column still reads the heap), no planner, no
+  B-tree page format, and no change to any aggregate other than a bare
+  `COUNT(*)` with no `GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`.
+- The secondary-index count consults the primary-key chain (in memory, one
+  map lookup per tuple) to decide the newest-visible-version rule, because a
+  key change leaves the old version in the old key's chain; that lookup is
+  why the small-table rows lose.
+
 ## Slice 36 — WAL-logged index page writes and partial-page repair
 
 Before: commit `388c2fe` (slice 35) — index pages are flushed but **not** WAL-logged,

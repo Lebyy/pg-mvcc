@@ -94,20 +94,24 @@ test('slice 7: the secondary index is persisted with the same page-image shape a
   assert.equal(stats.keys, 3); // alpha, beta, gamma
   assert.deepEqual(ids(again.query("SELECT * FROM t WHERE v = 'alpha'")), [1, 3]);
   again.close();
-  // corrupt one byte in the data pages -> rebuild, right rows
+  // corrupt one byte in the data pages -> repaired from the WAL (slice 36)
   const bytes = Buffer.from(readFileSync(path));
   bytes[4096 + 20] ^= 0x5a;
   writeFileSync(path, bytes);
   const third = Database.open(a.file);
-  assert.equal(third.indexStats('t', 'v').source, 'rebuilt');
+  assert.equal(third.indexStats('t', 'v').source, 'disk');
+  assert.equal(third.indexStats('t', 'v').pagesRepaired, 1);
   assert.deepEqual(ids(third.query("SELECT * FROM t WHERE v = 'beta'")), [2, 5]);
   third.close();
-  // a stale image (appliedLsn mismatch) is also rebuilt
+  // a stale image (appliedLsn mismatch) is restored from the WAL image
   const fourth = Database.open(a.file);
   fourth.exec("UPDATE t SET v = 'omega' WHERE id = 4");
   fourth.close();
+  // the commit flushed the image, so drop the file to force the WAL replay path
+  writeFileSync(path, Buffer.alloc(0));
   const fifth = Database.open(a.file);
   assert.equal(fifth.indexStats('t', 'v').source, 'disk');
+  assert.equal(fifth.indexStats('t', 'v').replayedFromWal, 1);
   assert.deepEqual(ids(fifth.query("SELECT * FROM t WHERE v = 'omega'")), [4]);
   assert.deepEqual(ids(fifth.query("SELECT * FROM t WHERE v = 'gamma'")), []);
   fifth.close();

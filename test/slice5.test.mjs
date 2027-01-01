@@ -56,22 +56,35 @@ test('slice 5: a corrupted index page is detected and the index is rebuilt from 
   writeFileSync(idx, flipped);
   const again = Database.open(file);
   const stats = again.indexStats('t');
-  assert.equal(stats.source, 'rebuilt');
+  // slice 36: with the WAL image present the page is repaired, not rebuilt
+  assert.equal(stats.source, 'disk');
+  assert.equal(stats.pagesRepaired, 1);
   assert.equal(stats.keys, 5);
   assert.deepEqual(ids(again.query('SELECT * FROM t WHERE id > 3')), [4, 5]);
-  // and the rebuild is flushed again on the next write
   again.exec("INSERT INTO t VALUES (6, 'v6')");
   again.close();
   const third = Database.open(file);
   assert.equal(third.indexStats('t').source, 'disk');
   assert.deepEqual(ids(third.query('SELECT * FROM t WHERE id >= 5')), [5, 6]);
+  // slice 36: when no WAL image remains (checkpoint truncated it), the same
+  // corruption still falls back to the heap rebuild
+  third.checkpoint();
   third.close();
+  const bytes2 = Buffer.from(readFileSync(idx));
+  bytes2[4096 + 20] ^= 0x5a;
+  writeFileSync(idx, bytes2);
+  const fourth = Database.open(file);
+  assert.equal(fourth.indexStats('t').source, 'rebuilt');
+  assert.equal(fourth.indexStats('t').rebuiltFromHeap, 1);
+  assert.equal(fourth.query('SELECT * FROM t WHERE id = 6').length, 1);
+  fourth.close();
 });
 
 test('slice 5: a truncated index page falls back to a rebuild and still returns the right rows', () => {
   const file = fresh('trunc');
   const db = Database.open(file);
   seed(db);
+  db.checkpoint(); // no WAL image left: the rebuild path is the only fallback
   db.close();
   truncateSync(db.indexPath('t'), 4096 + 100);
   const again = Database.open(file);

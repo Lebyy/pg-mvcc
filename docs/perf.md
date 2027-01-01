@@ -578,3 +578,57 @@ Reading the table honestly:
   heap scan is skipped, but no ms win is claimed there.
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
+
+## Slice 36 — WAL-logged index page writes and partial-page repair
+
+Before: commit `388c2fe` (slice 35) — index pages are flushed but **not** WAL-logged,
+so a crash between the commit record and the flush leaves a stale image that the
+digest check catches and **rebuilds from the heap**; a flipped byte in one index
+page also rebuilds the whole index.
+
+After: the working tree — every index flush first appends one `index-page` WAL frame
+carrying the whole page image at the applied LSN, then writes the pages. On open the
+index is loaded in one of four ways, each counted separately in `indexStats()`:
+clean (`pagesRepaired: 0`), page repair (`pagesRepaired`), WAL replay
+(`replayedFromWal: 1`), or heap rebuild (`rebuiltFromHeap: 1`, only when no WAL copy
+remains — e.g. after a checkpoint truncated the segment).
+
+Method: each side in its **own Node process**, Node **v24.22.3**, arm64, macOS 27.2.1,
+`t (id INT PRIMARY KEY, v TEXT, n INT)` with an index on `v`, the index file restored
+to the scenario's on-disk state before each timed open, 7 runs, **median**. Timed
+region = `Database.open()` + one `SELECT * FROM t WHERE v = 'v3'` so the index load is
+inside the measurement. `N = 20000` (399 index data pages) unless noted.
+
+| shape | N | before ms | after ms | before source | after source | after pagesTotal |
+| --- | --- | --- | --- | --- | --- | --- |
+| clean reopen | 20000 | 54.76 | 58.74 | disk | disk | 399 |
+| crash-then-replay (index file emptied) | 20000 | 49.45 | 63.01 | **rebuilt** | **disk** (`replayedFromWal`) | 399 |
+| corrupted page (one byte flipped) | 20000 | 49.33 | 57.75 | **rebuilt** | **disk** (`pagesRepaired: 1`) | 399 |
+| **tiny index (losing row)** | **20** | **0.38** | **3.92** | rebuilt | disk (`replayedFromWal`) | **1** |
+
+Reading the table honestly:
+
+- **The durable claim is the path and the counter, not the ms.** The crash row goes
+  from `rebuilt` to `disk` with `replayedFromWal: 1` and `rebuiltFromHeap: 0`, and
+  the corrupted-page row goes from `rebuilt` to `disk` with `pagesRepaired: 1` of
+  `pagesTotal: 399` — the WAL restores the index without a heap rebuild, and one
+  flipped byte repairs one page. That is what the two new tests assert.
+- **ms is not a win on this shape, and the table says so.** The replay path
+  (49.45 → 63.01 ms) and the repair path (49.33 → 57.75 ms) are **slower** than the
+  heap rebuild they replace at N=20000; the clean reopen is also slightly slower
+  (54.76 → 58.74). Both paths are O(index size); the WAL copy adds a frame parse and
+  a full page-image write where the rebuild only scanned the heap. The reason to take
+  the change is that the index is now **recoverable from the log** (no dependence on
+  the heap to hide a stale image), not that it is faster.
+- **The tiny index is the honest losing row.** At N=20 (1 data page) the WAL replay
+  costs **3.92 ms** against a **0.38 ms** heap rebuild — ~10× more work for the same
+  1 page, because the fixed WAL frame read + parse dominates when the image is one
+  page. A small index is better served by the rebuild; the code still takes the
+  replay path because the WAL copy exists, and that is the measured cost.
+- **No plan value changed.** The index WAL is a storage/recovery change; `explain()`
+  reports the same values by name (`index-limit-merge`, `index-limit-stream`,
+  `index-limit-stream-null`, `secondary-index`, `top-n`, `sort`, `index`,
+  `seq`, `index-nested-loop`), re-asserted in `test/slice36.test.mjs`.
+- **Still uncovered (named in the README):** join ordering/planner, a
+  covering-index-only read, and a B-tree page format (the index is still a sorted
+  map in a page image).

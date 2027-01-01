@@ -78,20 +78,33 @@ test('slice 8: a truncated or partial index image is still detected and rebuilt 
   const path = db.indexPath('t');
   const full = statSync(path).size;
   assert.ok(full > 2 * PAGE_SIZE, 'image has several pages');
-  // drop the last data page: page count no longer matches the header
+  // drop the last data page: slice 36 restores the image from the WAL
   writeFileSync(path, readFileSync(path).subarray(0, full - PAGE_SIZE));
   let again = Database.open(db.file);
-  assert.equal(again.indexStats('t').source, 'rebuilt');
+  assert.equal(again.indexStats('t').replayedFromWal, 1);
+  assert.equal(again.indexStats('t').source, 'disk');
   assert.deepEqual(ids(again.query('SELECT * FROM t WHERE id = 3')), [3]);
   again.close();
-  // a zero-filled tail page (right length, wrong digest) is also rejected
+  // a zero-filled data page is repaired from the WAL image too
   const img = Buffer.from(readFileSync(db.indexPath('t')));
   img.fill(0, PAGE_SIZE);
   writeFileSync(db.indexPath('t'), img);
   again = Database.open(db.file);
-  assert.equal(again.indexStats('t').source, 'rebuilt');
+  assert.equal(again.indexStats('t').pagesRepaired, 2, 'both data pages were zeroed');
+  assert.equal(again.indexStats('t').source, 'disk');
   assert.equal(again.query('SELECT * FROM t WHERE id = 60')[0].v, 'v60');
   again.close();
+  // with no WAL image (checkpoint truncated it), the rebuild fallback returns
+  const pre = Database.open(db.file);
+  pre.checkpoint();
+  pre.close();
+  const img2 = Buffer.from(readFileSync(db.indexPath('t')));
+  img2.fill(0, PAGE_SIZE);
+  writeFileSync(db.indexPath('t'), img2);
+  const fallback = Database.open(db.file);
+  assert.equal(fallback.indexStats('t').source, 'rebuilt');
+  assert.equal(fallback.query('SELECT * FROM t WHERE id = 60')[0].v, 'v60');
+  fallback.close();
   // and the next flush writes a clean image that loads from disk again
   const clean = Database.open(db.file);
   clean.exec('UPDATE t SET n = 99 WHERE id = 1');

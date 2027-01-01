@@ -2313,6 +2313,15 @@ export class Database {
     this.indexes = new Map(); // table -> KeyIndex (lazy, versioned)
     this.indexSources = new Map(); // table -> 'disk' | 'rebuilt' | 'memory'
     this.indexWrites = new Map(); // slot -> {pagesWritten, pagesTotal} for the last flush
+    // slice 36: where an index image came from, counted distinctly. A replay
+    // from the WAL is not a rebuild from the heap, and a per-page repair is
+    // not a whole-image rebuild.
+    this.indexReplayed = new Map(); // slot -> 1 when the image was restored from the WAL
+    this.indexRepaired = new Map(); // slot -> {pagesRepaired, pagesTotal} for the last load
+    this.indexRebuilt = new Map(); // slot -> 1 when the image was rebuilt from the heap
+    this.walIndexPending = new Map(); // slot -> true once the latest index image is in the WAL
+    this.walIndex = new Map(); // slot -> {appliedLsn, pages} latest index image seen in the WAL
+    this.walReplayed = 0; // heap records replayed from the WAL on this open
     this.heapRowsScanned = 0; // slice 34: rows visited by a full heap scan (the top-N fallback)
     this.walFd = null;
     this.heapFd = null;
@@ -2413,9 +2422,27 @@ export class Database {
         payload = rec.payload;
       }
       if (payload.lsn === undefined) payload = { ...payload, lsn: rec.lsn };
+      // slice 36: an index-page frame is not a transaction. It carries the
+      // page image for a slot at a given appliedLsn and is collected for
+      // _loadIndex; it must not move appliedLsn or the committed set. It is
+      // read before the lsn skip because it carries the applied lsn itself.
+      const idxOps = (payload.ops || []).filter((op) => op.kind === 'index-page');
+      if (idxOps.length) {
+        for (const op of idxOps) {
+          const slot = `${op.table}\u0000${op.column || ''}`;
+          const cur = this.walIndex.get(slot);
+          if (!cur || op.appliedLsn >= cur.appliedLsn) {
+            this.walIndex.set(slot, { appliedLsn: op.appliedLsn, pages: op.pages });
+          }
+        }
+        offset = nl + 1;
+        valid = offset;
+        continue;
+      }
       if (rec.lsn <= this.appliedLsn) { offset = nl + 1; valid = offset; continue; }
       if (!payload.commit) { offset = nl + 1; valid = offset; continue; }
       for (const op of payload.ops) this._applyOp(op);
+      this.walReplayed += 1;
       this.committed.add(payload.xid);
       this.appliedLsn = rec.lsn;
       this.nextLsn = Math.max(this.nextLsn, rec.lsn + 1);
@@ -2428,6 +2455,7 @@ export class Database {
   }
 
   _applyOp(op) {
+    if (op.kind === 'index-page') return;
     if (op.kind === 'create') {
       if (!this.tables.has(op.table)) this.tables.set(op.table, { name: op.table, columns: op.columns, tuples: [], version: 0, secondary: [] });
       return;
@@ -2580,6 +2608,7 @@ export class Database {
       idx = new KeyIndex(tbl, keyCols.length > 1 ? keyCols : keyCol);
       const loaded = this._loadIndex(table, idx, names ? names : tbl.columns[keyCol].name);
       this.indexSources.set(slot, loaded ? 'disk' : 'rebuilt');
+      if (!loaded) this.indexRebuilt.set(slot, 1);
       this.indexes.set(slot, idx);
     }
     return idx;
@@ -2598,12 +2627,19 @@ export class Database {
     idx._sync();
     let versions = 0;
     for (const k of idx.keys) versions += idx.byKey.get(idx._mapKey(k)).length;
-    const w = this.indexWrites.get(`${table}\u0000${col || ''}`) || {};
+    const slot = `${table}\u0000${col || ''}`;
+    const w = this.indexWrites.get(slot) || {};
+    const rp = this.indexRepaired.get(slot) || {};
     return {
-      source: this.indexSources.get(`${table}\u0000${col || ''}`), keys: idx.keys.length, versions,
+      source: this.indexSources.get(slot), keys: idx.keys.length, versions,
       pagesWritten: w.pagesWritten === undefined ? 0 : w.pagesWritten,
-      pagesTotal: w.pagesTotal === undefined ? 0 : w.pagesTotal,
+      pagesTotal: w.pagesTotal === undefined ? (rp.pagesTotal === undefined ? 0 : rp.pagesTotal) : w.pagesTotal,
       keyReads: idx.keyReads,
+      // slice 36: distinct counters — a WAL replay is never reported as a
+      // heap rebuild, and a repaired page is never reported as a rebuild.
+      replayedFromWal: this.indexReplayed.get(slot) ? 1 : 0,
+      rebuiltFromHeap: this.indexRebuilt.get(slot) ? 1 : 0,
+      pagesRepaired: rp.pagesRepaired === undefined ? 0 : rp.pagesRepaired,
     };
   }
 
@@ -2616,20 +2652,7 @@ export class Database {
     const pk = tbl.columns.findIndex((c) => c.pk);
     if (pk < 0) return;
     const idx = this._index(table, col);
-    const chunks = [];
-    let entries = [];
-    let size = 0;
-    for (const e of idx.entries()) {
-      const s = JSON.stringify(e).length + 2;
-      if (size + s > PAGE_SIZE - 8 && entries.length > 0) {
-        chunks.push(JSON.stringify({ entries }));
-        entries = [];
-        size = 0;
-      }
-      entries.push(e);
-      size += s;
-    }
-    if (entries.length > 0) chunks.push(JSON.stringify({ entries }));
+    const chunks = this._indexChunks(idx);
     // one zero-padded page per chunk
     const data = Buffer.alloc(chunks.length * PAGE_SIZE, 0);
     chunks.forEach((c, i) => Buffer.from(c, 'utf8').copy(data, i * PAGE_SIZE));
@@ -2642,6 +2665,9 @@ export class Database {
     const hb = Buffer.alloc(PAGE_SIZE, 0);
     Buffer.from(header, 'utf8').copy(hb);
     const path = this.indexPath(table, col);
+    // slice 36: the WAL frame comes FIRST, so a crash between the WAL append
+    // and the page write leaves a stale image that replay restores.
+    this._walIndexImage(table, col, chunks, this.appliedLsn);
     // Incremental flush: compare each new data page with what is already on
     // disk and write only the pages whose bytes changed. The header (digest +
     // appliedLsn) is always rewritten; if the file is missing, short, or has
@@ -2662,29 +2688,195 @@ export class Database {
     ftruncateSync(fd, (chunks.length + 1) * PAGE_SIZE);
     fsyncSync(fd);
     closeSync(fd);
-    this.indexSources.set(`${table}\u0000${col || ''}`, 'disk');
-    this.indexWrites.set(`${table}\u0000${col || ''}`, { pagesWritten, pagesTotal: chunks.length });
+    const slot = `${table}\u0000${col || ''}`;
+    this.indexSources.set(slot, 'disk');
+    this.indexWrites.set(slot, { pagesWritten, pagesTotal: chunks.length });
   }
 
-  // Try to load the index page image. Returns true only when the file is
-  // whole (page multiple), its format matches, its digest matches the data
-  // pages, and its appliedLsn equals this database's. Anything else returns
-  // false and the caller rebuilds from the heap.
+  // Slice 36: one JSON chunk per data page, the same shape the image uses.
+  _indexChunks(idx) {
+    const chunks = [];
+    let entries = [];
+    let size = 0;
+    for (const e of idx.entries()) {
+      const s = JSON.stringify(e).length + 2;
+      if (size + s > PAGE_SIZE - 8 && entries.length > 0) {
+        chunks.push(JSON.stringify({ entries }));
+        entries = [];
+        size = 0;
+      }
+      entries.push(e);
+      size += s;
+    }
+    if (entries.length > 0) chunks.push(JSON.stringify({ entries }));
+    return chunks;
+  }
+
+  // Slice 36: write an index image file from chunks (incremental, header
+  // always rewritten). Returns the number of data pages written.
+  _writeIndexFile(table, col, chunks, lsn = this.appliedLsn, idxArg = null) {
+    const data = Buffer.alloc(chunks.length * PAGE_SIZE, 0);
+    chunks.forEach((c, i) => Buffer.from(c, 'utf8').copy(data, i * PAGE_SIZE));
+    const digest = createHash('sha256').update(data).digest('hex');
+    const idx = idxArg || this._index(table, col);
+    const tbl = this.tables.get(table);
+    // Slice 36: count from the chunks, not the in-memory index. On the replay
+    // path the chunks ARE the truth and the index has not been loaded yet, so
+    // counting from `idx` would write a header with keys: 0.
+    let keys = 0;
+    let versions = 0;
+    for (const c of chunks) {
+      if (!c) continue;
+      for (const e of JSON.parse(c).entries) { keys += 1; versions += (e.v ? e.v.length : 1); }
+    }
+    const header = JSON.stringify({
+      format: INDEX_FORMAT, table, pk: idx.pk, ...(col ? { key: idx.composite ? idx.keyCols.map((c) => tbl.columns[c].name) : col } : {}), appliedLsn: lsn,
+      keys, versions, pages: chunks.length, digest,
+    });
+    const hb = Buffer.alloc(PAGE_SIZE, 0);
+    Buffer.from(header, 'utf8').copy(hb);
+    const path = this.indexPath(table, col);
+    let old = null;
+    try { old = readFileSync(path); } catch { /* first write */ }
+    const sameShape = old && old.length === (chunks.length + 1) * PAGE_SIZE;
+    const fd = old ? openSync(path, 'r+') : openSync(path, 'w');
+    let pagesWritten = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      const from = (i + 1) * PAGE_SIZE;
+      const page = data.subarray(i * PAGE_SIZE, (i + 1) * PAGE_SIZE);
+      if (sameShape && Buffer.compare(old.subarray(from, from + PAGE_SIZE), page) === 0) continue;
+      writeSync(fd, page, 0, PAGE_SIZE, from);
+      pagesWritten += 1;
+    }
+    writeSync(fd, hb, 0, PAGE_SIZE, 0);
+    ftruncateSync(fd, (chunks.length + 1) * PAGE_SIZE);
+    fsyncSync(fd);
+    closeSync(fd);
+    return pagesWritten;
+  }
+
+  // Slice 36: one WAL frame carrying every index data page (the JSON chunk
+  // text, not the zero padding) plus the applied lsn and digest. Written by
+  // _writeIndex, so the WAL always holds the latest image for each index.
+  _walIndexImage(table, col, chunks, lsn) {
+    if (!this.walFd) return;
+    const op = {
+      kind: 'index-page', table, column: col || null, appliedLsn: lsn,
+      pages: chunks.map((c) => c),
+    };
+    // The frame carries the applied lsn of the image it holds, not a new
+    // transaction lsn: index frames do not consume LSNs, so `appliedLsn`
+    // still equals the number of transaction records (slice 3's invariant).
+    const frame = {
+      lsn: lsn,
+      len: Buffer.byteLength(JSON.stringify({ xid: this.nextXid, commit: true, ops: [op] }), 'utf8'),
+      crc: crc32(Buffer.from(JSON.stringify({ xid: this.nextXid, commit: true, ops: [op] }), 'utf8')).toString(16).padStart(8, '0'),
+      payload: { xid: this.nextXid, commit: true, ops: [op] },
+    };
+    writeSync(this.walFd, JSON.stringify(frame) + '\n', null, 'utf8');
+    fsyncSync(this.walFd);
+    this.walIndexPending.set(`${table}\u0000${col || ''}`, true);
+  }
+
+  // Slice 36: load the index page image. Three distinct outcomes, counted
+  // separately in indexStats():
+  //   - clean: the image is whole and matches appliedLsn (nothing counted);
+  //   - repaired: the image header is current but some data pages differ from
+  //     the WAL copy, so only those pages are rewritten (pagesRepaired);
+  //   - replayed: the image is stale or missing pages, so the whole image is
+  //     rewritten from the WAL without a heap scan (replayedFromWal);
+  //   - rebuilt: no usable WAL copy, so the index is rebuilt from the heap
+  //     (rebuiltFromHeap, done by the caller).
   _loadIndex(table, idx, keyName) {
-    const path = this.indexPath(table, keyName === this.tables.get(table).columns[this.tables.get(table).columns.findIndex((c) => c.pk)].name ? undefined : keyName);
-    if (!existsSync(path)) return false;
-    let buf;
-    try { buf = readFileSync(path); } catch { return false; }
-    if (buf.length < PAGE_SIZE || buf.length % PAGE_SIZE !== 0) return false;
-    let header;
-    try {
-      header = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
-    } catch { return false; }
-    if (header.format !== INDEX_FORMAT || header.table !== table || header.pk !== idx.pk) return false;
-    const headerKey = header.key !== undefined ? header.key
-      : this.tables.get(table).columns[header.pk]?.name;
+    const pkName = this.tables.get(table).columns[idx.pk].name;
+    const col = keyName === pkName ? undefined : keyName;
+    const slot = `${table}\u0000${col || ''}`;
+    const path = this.indexPath(table, col);
     const norm = (k) => (Array.isArray(k) ? k.join(',') : k);
-    if (norm(headerKey) !== norm(keyName)) return false;
+    const wal = this.walIndex.get(slot) || null;
+    const walOk = wal && wal.appliedLsn === this.appliedLsn && Array.isArray(wal.pages);
+    let buf = null;
+    try { buf = readFileSync(path); } catch { buf = null; }
+    let header = null;
+    if (buf && buf.length >= PAGE_SIZE && buf.length % PAGE_SIZE === 0) {
+      try { header = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim()); } catch { header = null; }
+    }
+    const headerKey = header ? (header.key !== undefined ? header.key
+      : this.tables.get(table).columns[header.pk]?.name) : null;
+    const metaOk = header && header.format === INDEX_FORMAT && header.table === table
+      && header.pk === idx.pk && norm(headerKey) === norm(keyName);
+    const headerCurrent = metaOk && header.appliedLsn === this.appliedLsn;
+
+    // Expected data pages, from the WAL when it holds the current image.
+    let chunks = null;
+    if (walOk) chunks = wal.pages;
+
+    if (headerCurrent && chunks && header.pages === chunks.length
+      && buf.length === (chunks.length + 1) * PAGE_SIZE) {
+      // The image claims to be current. A matching digest means every data
+      // page is intact: load from disk with no WAL work at all. Only a
+      // mismatch goes to the per-page repair path below.
+      const data = buf.subarray(PAGE_SIZE);
+      const digestOk = createHash('sha256').update(data).digest('hex') === header.digest;
+      if (digestOk) {
+        const entries = [];
+        for (let p = 0; p < chunks.length; p++) {
+          const chunk = chunks[p];
+          if (!chunk) continue;
+          try { entries.push(...JSON.parse(chunk).entries); } catch { return false; }
+        }
+        if (entries.length !== header.keys) return false;
+        idx.load(entries);
+        this.indexRepaired.set(slot, { pagesRepaired: 0, pagesTotal: chunks.length });
+        this.indexWrites.set(slot, { pagesWritten: 0, pagesTotal: chunks.length });
+        return true;
+      }
+      // Repair only the data pages that differ; the header is already current.
+      const want = Buffer.alloc(chunks.length * PAGE_SIZE, 0);
+      chunks.forEach((c, i) => Buffer.from(c, 'utf8').copy(want, i * PAGE_SIZE));
+      let pagesRepaired = 0;
+      const fd = openSync(path, 'r+');
+      for (let p = 0; p < chunks.length; p++) {
+        const from = (p + 1) * PAGE_SIZE;
+        const page = want.subarray(p * PAGE_SIZE, (p + 1) * PAGE_SIZE);
+        if (Buffer.compare(buf.subarray(from, from + PAGE_SIZE), page) === 0) continue;
+        writeSync(fd, page, 0, PAGE_SIZE, from);
+        pagesRepaired += 1;
+      }
+      fsyncSync(fd);
+      closeSync(fd);
+      const entries = [];
+      for (let p = 0; p < chunks.length; p++) {
+        if (!chunks[p]) continue;
+        entries.push(...JSON.parse(chunks[p]).entries);
+      }
+      if (entries.length !== header.keys) return false;
+      idx.load(entries);
+      this.indexRepaired.set(slot, { pagesRepaired, pagesTotal: chunks.length });
+      this.indexWrites.set(slot, { pagesWritten: pagesRepaired, pagesTotal: chunks.length });
+      return true;
+    }
+
+    if (chunks) {
+      // Stale or truncated image: restore the whole image from the WAL. No
+      // heap scan, and no heap rebuild.
+      const pages = this._writeIndexFile(table, col, chunks, this.appliedLsn, idx);
+      const entries = [];
+      for (let p = 0; p < chunks.length; p++) {
+        if (!chunks[p]) continue;
+        entries.push(...JSON.parse(chunks[p]).entries);
+      }
+      idx.load(entries);
+      this.indexReplayed.set(slot, 1);
+      this.indexRepaired.set(slot, { pagesRepaired: 0, pagesTotal: chunks.length });
+      this.indexWrites.set(slot, { pagesWritten: pages, pagesTotal: chunks.length });
+      return true;
+    }
+
+    // No WAL copy: the pre-slice-36 path — load a valid current image, else
+    // let the caller rebuild from the heap.
+    if (!existsSync(path)) return false;
+    if (!buf || !metaOk) return false;
     if (header.appliedLsn !== this.appliedLsn) return false;
     const data = buf.subarray(PAGE_SIZE);
     if (header.pages * PAGE_SIZE !== data.length) return false;
@@ -2700,7 +2892,8 @@ export class Database {
     }
     if (entries.length !== header.keys) return false;
     idx.load(entries);
-    this.indexWrites.set(`${table}\u0000${idx.tbl.columns[idx.keyCol].name === this.tables.get(table).columns[header.pk].name ? '' : idx.tbl.columns[idx.keyCol].name}`, { pagesWritten: 0, pagesTotal: header.pages });
+    this.indexRepaired.set(slot, { pagesRepaired: 0, pagesTotal: header.pages });
+    this.indexWrites.set(slot, { pagesWritten: 0, pagesTotal: header.pages });
     return true;
   }
 
@@ -2849,8 +3042,13 @@ export class Database {
   // Returns the number of WAL records folded into the heap. Open snapshots are
   // unaffected: the heap keeps every version, only the log is shortened.
   checkpoint() {
+    // slice 36: count transaction records only; an index-page frame is a
+    // page image, not a heap op folded into the checkpoint.
     const lines = existsSync(this.walPath)
       ? readFileSync(this.walPath, 'utf8').split('\n').filter(Boolean)
+        .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+        .filter((r) => r && (r.payload ? (r.payload.ops || []) : (r.ops || []))
+          .some((op) => op.kind !== 'index-page'))
       : [];
     this._flushHeap();
     this.checkpointLsn = this.appliedLsn;

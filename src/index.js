@@ -1758,6 +1758,21 @@ class Snapshot {
       sides[i].onIndex = keys[i] !== null && keys[i].indexCol !== null;
       sides[i].indexCol = sides[i].onIndex ? keys[i].indexCol : null;
     }
+    // slice 43: is the probe side's projection covered by its single-column
+    // index? Only then does the probe read the index instead of the heap: the
+    // ON column is the index column (it is probed) and every projected
+    // column of that side must be that same column. SELECT * (no projection
+    // list) is never covered, and an aggregate/expression projection goes
+    // through the grouped path. The BUILD side is untouched by this — a
+    // covering probe says nothing about the other side's heap rows.
+    const covering = sides.map((side) => {
+      if (!side.onIndex || !st.projections || !st.projections.length) return false;
+      if (st.projections.some((p) => p.kind !== 'col')) return false;
+      const idxCol = side.tbl.columns.findIndex((c) => c.name === side.indexCol);
+      const own = st.projections.map((p) => ref(p.name)).filter((r) => r.side === side);
+      if (!own.length) return false;
+      return own.every((r) => r.idx === idxCol);
+    });
     // nested loop, left-deep: accumulate the joined rows stage by stage
     let joined = null;
     for (let i = 0; i < sides.length; i++) {
@@ -1808,6 +1823,8 @@ class Snapshot {
           }
         }
         const matchedRight = new Set();
+        const cover = covering[i];
+        const walked = new Set(); // distinct probe keys already read from the image
         for (const row of joined) {
           const lv = keyVal(row);
           if (lv === null || lv === undefined) {
@@ -1815,6 +1832,18 @@ class Snapshot {
             continue;
           }
           idx.keyReads++;
+          // slice 43: a covering probe reads the key's slot from the on-disk
+          // index image (the directory page + the page it points at are
+          // counted in pagesVisited), so the read is a real page walk and not
+          // a claimed seek. Once per distinct key; the tuple chain itself is
+          // the same in-memory chain the slice-31/32 path used.
+          if (cover) {
+            const mk = idx._mapKey(lv);
+            if (!walked.has(mk)) {
+              walked.add(mk);
+              this.db.indexLookup(side.table, side.indexCol, lv);
+            }
+          }
           const tuples = idx.byKey.get(idx._mapKey(lv)) || [];
           let matched = false;
           for (const t of tuples) {
@@ -1823,6 +1852,10 @@ class Snapshot {
             // a WHERE pushed into the right side's scan still filters the
             // probed tuples: same predicate, same result as the full scan
             if (scanWhere && !scanWhere.every((p) => matchPredicate(t.values[p.idx], p))) continue;
+            // slice 43: a non-covering probe still resolves the row from the
+            // heap (its projection needs a column the index does not carry),
+            // so count it. The covering probe reads the index and counts 0.
+            if (!cover) this.db.heapRowsFetched++;
             matched = true;
             matchedRight.add(t);
             next.push({ ...row, [side.qual]: t });

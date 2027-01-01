@@ -579,6 +579,45 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 43 — a covering read for joins (the probe side stops fetching heap rows)
+
+Before: commit `bc2a709` (slice 42) — an `index-nested-loop` join probed the
+probe side's in-memory index chain but still resolved each probed tuple from
+the heap, and the probe path never incremented `heapRowsFetched` at all, so
+the counter could not tell a covering probe from a heap one (`pagesVisited`
+delta **0**). After: the working tree — when the probe side's single-column
+secondary index carries the ON column and **every projected column of that
+side** is that same column, the probe reads the key's slot from the on-disk
+index image (counting the directory page and the data page it points at in
+`pagesVisited`) and fetches **0** heap rows for the probe side. The **build
+side is untouched**: it still reads its own heap rows. `SELECT *`, an
+aggregate/expression projection, and a projection naming a column outside the
+index all keep the prior path and still count their probe heap rows.
+
+Method: each side in its **own** Node process (`node /tmp/bench43.mjs <repo>
+<label>`), Node **v24.22.3**, arm64, macOS 27.2.1; `a (id INT PRIMARY KEY, k
+INT)` with `N` rows and `b (id INT PRIMARY KEY, k INT, v INT)` with `2N`
+rows, `k = i % 20`, `CREATE INDEX ON b (k)`, 7 runs, **median**, timed region
+= one `db.query(...)` on a fresh database per run. Before = `bc2a709`, after =
+working tree.
+
+| shape | N (a/b) | rows | heapRowsFetched before → after | pagesVisited (after) | keyReads | ms before → after | verdict |
+|---|---|---|---|---|---|---|---|
+| **covering** `SELECT a.id, b.k` | 20 / 40 | 40 | 20 → **20** | 40 | 20 | 0.246 → **1.539** | **loss on ms** — 20 probe keys × 2 page reads cost more than 20 heap rows |
+| **covering** `SELECT a.id, b.k` | 200 / 400 | 4,000 | 200 → **200** | 40 | 200 | 1.394 → **3.347** | **loss on ms** |
+| **covering** `SELECT a.id, b.k` | 2000 / 4000 | 400,000 | 2000 → **2000** | 40 | 2000 | 147.073 → **216.685** | **loss on ms** |
+| **non-covering** `SELECT a.id, b.v` | 200 / 400 | 4,000 | 200 → **4,200** | 0 | 200 | 1.228 → **2.603** | the counter now shows the probe's 4,000 heap rows |
+
+**Honest losing rows:** every covering row is slower on ms than the slice-42
+path — the page walk is a real cost (1.539 ms against 0.246 ms at N=20), and
+the slice-43 code does not claim a speed win. What it claims is the counter:
+before, the probe's heap reads were invisible; after, a covering probe
+contributes **0** of the join's `heapRowsFetched` (the 20 / 200 / 2000 above
+is the **build** side only), while the non-covering projection contributes
+its 4,000 probe rows on top of the build side's 200. `pagesVisited` = 40 =
+20 distinct keys × 2 pages (header directory + one data page), so the read is
+a counted walk, not a claimed seek.
+
 ## Slice 42 — a `!=` projection through the index (`heapRowsFetched` = 0, pages walked)
 
 Before: commit `18be2cb` (slice 41) — `SELECT g FROM t WHERE g != 7` planned `'seq'`,

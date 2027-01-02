@@ -579,6 +579,49 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 47 — the estimator reads the index instead of the heap (the numbers are the contract, not the ms)
+
+Shape: the slice-45/46 `loss2` chain (`a` 3 rows, `b` 30 rows, `c` 20000 rows, index on
+`a.k`). `before` = `367c817` (slice 46, row counts from `snap._rows(table, null).length`),
+`after` = the slice-47 commit. Each side in its **own** Node process, **7 runs, median**.
+Node v24.22.3, arm64, macOS 27.2.1.
+
+`explain()` was the slowest part of the query: on this shape the row-count estimate cost
+more than the join it was planning. `count(x)` in `joinOrderOf` now calls
+`indexCountOf` + `snap._indexCount` (the slice-37 path) and falls back to `_rows` only
+when the table has no primary key; `_joinBuildInfo`'s build-side counts take the same
+path. The duck-typed statement carries `limit: null`, or `indexCountOf` returns null
+silently and nothing changes.
+
+| shape | Side | `explain` ms (median) | `query` ms (median) | plan | cost written / reversed | rows est | heap rows scanned by explain |
+|---|---|---|---|---|---|---|---|
+| **`loss2` a=3 b=30 c=20000, index on `a.k`** | before `367c817` | **3718.529** | 1463.651 | `seq` | 620030 / 1800033 | c 20000, b 30, a 3 | **80129** |
+| **`loss2`** | after | **7.032** | 1100.952 | `seq` | 620030 / 1800033 | c 20000, b 30, a 3 | **0** |
+| `small` a=3 b=30 c=120, index on `a.k` | before | 0.194 | 0.321 | `seq` | 3750 / 10833 | c 120, b 30, a 3 | 609 |
+| `small` | after | 0.143 | 0.173 | `seq` | 3750 / 10833 | c 120, b 30, a 3 | 0 |
+
+- **The estimate numbers are unchanged — that is the contract, not the ms.** Every row
+  on both sides reports the same `rows` per side, the same `cost` pair, the same
+  `reason` (`cost-model-written-cheaper`) and the same `plan` (`seq`) and `joinSteps`
+  (`hash, index-nested-loop`). `test/slice47.test.mjs` asserts those values by name,
+  so a future change that speeds the estimate up by changing the estimate is a failure.
+- **The win is `explain` ms and total ms on a shape where the estimate dominated.**
+  `explain` 3718.529 → 7.032 ms (≈529×) on `loss2`, and `query` 1463.651 → 1100.952 ms
+  because the plan call itself is part of every query. `heapRowsScanned` during
+  `explain` alone is **80129 → 0** (the table column, measured in its own run): three
+  full `_rows` scans — 20000 + 30 + 3 plus the build-side counts — become zero heap
+  rows, all answered from the index version chains.
+- **A small table sees ~0.** `small` c=120: `explain` 0.194 → 0.143 ms and `query`
+  0.321 → 0.173 ms, both inside the noise of a 0.2 ms measurement; the `small` row is
+  the honest "no meaningful win" row. This slice claims no speedup on small tables.
+- **The fallback matters and is tested.** A table with no primary-key column (so
+  `indexCountOf` returns null) still estimates correctly through `_rows`: `c` 120 rows,
+  cost 10950 / 10833, `cost-model`, plan `cost-ordered`, 1200 output rows, and
+  `heapRowsScanned` moves — `test/slice47.test.mjs` pins that a fallback happened
+  rather than a silent 0. After churn (deletes + updates on `c`), the index estimate
+  equals `SELECT COUNT(*) FROM c` and still scans 0 heap rows.
+- `pagesTotal` / `pagesWritten` are 0 on every row (no flush between runs).
+
 ## Slice 46 — the cost model: per-step price with an index-probe term (`joinOrder.cost`)
 
 Shape: the same three-table INNER chain as slice 45 (`c JOIN b ON b.k = c.k JOIN a ON

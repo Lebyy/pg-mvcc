@@ -236,9 +236,21 @@ function joinOrderOf(st, db) {
     });
     return hits.length === 1 ? hits[0] : null;
   };
+  // Slice 47: estimate from the index count path, not a full heap scan.
+  // `snap._rows(table, null)` materialised every tuple on every call — three
+  // times per explain, which cost more than the join it was planning. The
+  // duck-typed statement must carry `limit: null` (and no join/group/order)
+  // or `indexCountOf` returns null silently. A table with no primary key
+  // still has no working index path: fall back to the heap scan.
   const count = (x) => {
     const snap = new Snapshot(db, db.nextXid, db.committed);
     try {
+      const tbl = db.tables.get(x.table);
+      const ic = tbl && indexCountOf({
+        projections: [{ kind: 'agg', fn: 'COUNT', col: null }],
+        limit: null,
+      }, tbl);
+      if (ic) return snap._indexCount(x.table, ic.col, null);
       return snap._rows(x.table, null).length;
     } finally {
       snap.close();
@@ -3480,6 +3492,16 @@ export class Database {
         }).map((w) => (w.col.includes('.') ? { ...w, col: w.col.split('.')[1] } : w));
       }
       if (!tbl) throw new Error(`no such table: ${s.table}`);
+      // Slice 47: the same index count path as `joinOrderOf`'s estimator, so
+      // explain() stops materialising both sides of the first step. The
+      // predicate list goes into `where` so `indexCountOf` can still pick a
+      // key range; a table with no working index path falls back to the heap.
+      const ic = indexCountOf({
+        projections: [{ kind: 'agg', fn: 'COUNT', col: null }],
+        limit: null,
+        where: mine.length ? mine : null,
+      }, tbl);
+      if (ic) return snap._indexCount(s.table, ic.col, mine.length ? mine : null);
       return snap._rows(s.table, mine.length ? mine : null).length;
     };
     const left = count(0);

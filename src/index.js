@@ -200,8 +200,100 @@ function stepProbeColumn(db, st, joins, stepIndex) {
   return secondarySingleColumn(tbl, col) ? col : null;
 }
 
-function joinPlanOf(st, db) {
+// Slice 45: the first-step ordering decision for a three-table chain.
+// Scope is deliberately narrow: ONLY a three-table chain whose two joins are
+// both INNER equalities, and where the middle table is connectable to BOTH
+// ends (the second ON names the middle table and the third). Then the chain
+// can be walked from either end, and the first table is chosen by a
+// row-count estimate (the visible row count of each end table; the smaller
+// end starts). Ties and any other shape keep the written order and their
+// prior plan value. No general planner, no cost model beyond this estimate.
+// The result is a plain object so `explain()` can show the estimate and the
+// choice it drove, and so the executor and `joinPlanOf` read the same one.
+function joinOrderOf(st, db) {
   const joins = st.joins && st.joins.length ? st.joins : (st.join ? [st.join] : []);
+  if (!db || joins.length !== 2) return null;
+  const s0 = { qual: st.alias || st.table, table: st.table, alias: st.alias || st.table, kind: null, on: null };
+  const s1 = { qual: joins[0].alias || joins[0].table, table: joins[0].table, alias: joins[0].alias || joins[0].table, kind: joins[0].kind, on: joins[0].on };
+  const s2 = { qual: joins[1].alias || joins[1].table, table: joins[1].table, alias: joins[1].alias || joins[1].table, kind: joins[1].kind, on: joins[1].on };
+  const sides = [s0, s1, s2];
+  const inner = (x) => x.kind === 'inner' && Array.isArray(x.on) && x.on.length === 2;
+  // which side a raw ref names: qualified -> that side; unqualified -> the
+  // one side whose table owns the column (ambiguous or unknown -> null)
+  const sideOf = (raw) => {
+    const i = raw.indexOf('.');
+    if (i >= 0) {
+      const q = raw.slice(0, i);
+      const c = raw.slice(i + 1);
+      const hit = sides.find((x) => x.qual === q);
+      if (!hit) return null;
+      const tbl = db.tables.get(hit.table);
+      return tbl && tbl.columns.some((x) => x.name === c) ? hit : null;
+    }
+    const hits = sides.filter((x) => {
+      const tbl = db.tables.get(x.table);
+      return tbl && tbl.columns.some((c) => c.name === raw);
+    });
+    return hits.length === 1 ? hits[0] : null;
+  };
+  const count = (x) => {
+    const snap = new Snapshot(db, db.nextXid, db.committed);
+    try {
+      return snap._rows(x.table, null).length;
+    } finally {
+      snap.close();
+    }
+  };
+  const rows = sides.map((x) => ({ qual: x.qual, rows: count(x) }));
+  const written = sides.map((x) => x.qual);
+  // the middle table (s1) is connectable to both ends when the second join
+  // names the middle and the third table (one column each)
+  const m = joins[1].on ? [sideOf(joins[1].on[0]), sideOf(joins[1].on[1])] : [null, null];
+  const middleBoth = inner(s1) && inner(s2)
+    && ((m[0] === s1 && m[1] === s2) || (m[0] === s2 && m[1] === s1));
+  const info = { written, chosen: written.slice(), reordered: false, rows, reason: null };
+  if (!inner(s1) || !inner(s2)) {
+    info.reason = 'outer-or-cross';
+    return info;
+  }
+  if (!middleBoth) {
+    // a star shape (the third table hangs off the first, not the middle):
+    // only the written order is connectable
+    info.reason = 'one-connectable-order';
+    return info;
+  }
+  // two connectable orders: written [s0,s1,s2] and reversed [s2,s1,s0].
+  // Pick the end with the smaller row estimate; a tie keeps written.
+  if (rows[2].rows < rows[0].rows) {
+    info.chosen = [s2.qual, s1.qual, s0.qual];
+    info.reordered = true;
+    info.reason = 'row-estimate';
+  } else {
+    info.reason = 'row-estimate-written-smaller';
+  }
+  return info;
+}
+
+// The chain in the order the executor will actually walk it: the written
+// order, or the reversed order when joinOrderOf chose it. Both joinPlanOf
+// and _joinedQuery read this, so the reported plan and the execution agree.
+function orderedChain(st, db) {
+  const joins = st.joins && st.joins.length ? st.joins : (st.join ? [st.join] : []);
+  const info = joinOrderOf(st, db);
+  if (!info || !info.reordered) return { st, joins, info };
+  const j0 = joins[0];
+  const j1 = joins[1];
+  const revJoins = [
+    { table: j0.table, alias: j0.alias, kind: j0.kind, on: j1.on },
+    { table: st.table, alias: st.alias, kind: j0.kind, on: j0.on },
+  ];
+  const revSt = { ...st, table: j1.table, alias: j1.alias, join: revJoins[0], joins: revJoins };
+  return { st: revSt, joins: revJoins, info };
+}
+
+function joinPlanOf(st, db) {
+  const ch = orderedChain(st, db);
+  const joins = ch.joins;
   return joins.map((j, i) => {
     if (j.kind === 'cross' || !j.on) return 'nested-loop';
     // slice 31/32: index-driven join when the added (right) side's equality
@@ -210,7 +302,7 @@ function joinPlanOf(st, db) {
     // table. It is a distinct plan value so it is never confused with the
     // hash join or the nested loop. Step 0 is hash when not probed; every
     // later step is nested-loop when not probed.
-    if (db && stepProbeColumn(db, st, joins, i)) return 'index-nested-loop';
+    if (db && stepProbeColumn(db, ch.st, joins, i)) return 'index-nested-loop';
     return i === 0 ? 'hash' : 'nested-loop';
   });
 }
@@ -1687,6 +1779,12 @@ class Snapshot {
   // There is no hash join, no join ordering and no index-driven join: the
   // only index use is the ordinary access path for each side's own WHERE.
   _joinedQuery(tbl, st) {
+    // slice 45: the first-step ordering decision. For a three-table INNER
+    // chain whose middle table connects both ends, the chain is walked from
+    // the end with the smaller row estimate (ties and other shapes keep the
+    // written order). The executor and explain()/joinPlanOf both read the
+    // same orderedChain(), so the reported plan is the executed plan.
+    st = orderedChain(st, this.db).st;
     // A chain is one to three tables. The first pair is joined, then each
     // later table is joined to that accumulated result: left-deep, fully
     // materialised, no index-driven join, no reordering. A step whose ON is
@@ -3309,12 +3407,14 @@ export class Database {
     }
     const grouped = st.groupBy || (st.projections && st.projections.some((p) => p.kind === 'agg' || p.kind === 'expr'));
     const joinSteps = st.join ? joinPlanOf(st, this) : null;
+    const joinOrder = st.join ? joinOrderOf(st, this) : null;
     const build = st.join ? this._joinBuildInfo(st) : { buildSide: null, joinRows: null };
     // the heuristic's pick vs what the executor actually builds: slice 25
     // built on the smaller side, slice 26 hashes the right side again
     const builtSide = build.buildSide === null ? null : 'right';
     return {
-      plan: idxCount ? 'index-only' : (idxOrder ? 'secondary-index' : plan.plan),
+      plan: idxCount ? 'index-only' : (idxOrder ? 'secondary-index'
+        : (joinOrder && joinOrder.reordered ? 'cost-ordered' : plan.plan)),
       column: idxCount ? idxCount.name : (idxOrder ? idxOrder.col : plan.column),
       order: orderPath || mergePath || (usesTopN(st) ? 'top-n' : (st.order ? 'sort' : null)),
       join: joinSteps ? joinSteps[0] : null,
@@ -3323,6 +3423,7 @@ export class Database {
       buildSide: build.buildSide,
       builtSide,
       joinRows: build.joinRows,
+      ...(joinOrder ? { joinOrder } : {}),
       group: grouped ? 'hash' : null,
     };
   }

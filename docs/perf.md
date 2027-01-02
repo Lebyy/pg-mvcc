@@ -579,6 +579,51 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 45 — first-step join order from a row-count estimate (`explain().plan` reports `cost-ordered`)
+
+Shape: a three-table INNER chain `a JOIN b ON b.k = a.k JOIN c ON c.k = b.k` (written order
+`c, b, a` in the SQL below; the middle table `b` connects both ends, so both
+`[a,b,c]` and `[c,b,a]` are connectable). The decision is ONE: which end table starts
+the chain, chosen by the visible row count of each end (`joinOrder.rows` reports the
+estimate per side in written order). `before` = `6b8d391` (slice 44), `after` = the
+slice-45 commit, each side in its **own** Node process, **7 runs, median**. Node
+v24.22.3, arm64, macOS 27.2.1. Query: `SELECT c.id AS cid, b.id AS bid, a.id AS aid
+FROM c JOIN b ON b.k = c.k JOIN a ON b.k = a.k`.
+
+| shape | Side | ms (median) | plan | chosen | steps | pagesTotal | pagesWritten |
+|---|---|---|---|---|---|---|---|
+| `small-start` a=3 b=30 c=120 | before `6b8d391` | 0.598 | `seq` | — (no decision) | `hash, nested-loop` | 0 | 0 |
+| `small-start` | after | 0.465 | `cost-ordered` | `[a,b,c]` | `hash, nested-loop` | 0 | 0 |
+| `big` a=200 b=2000 c=20000 | before | 4732.376 | `seq` | — | `hash, nested-loop` | 0 | 0 |
+| `big` | after | 4560.325 | `cost-ordered` | `[a,b,c]` | `hash, nested-loop` | 0 | 0 |
+| **`loss2` a=3 b=30 c=20000, index on `a.k`** | before | **706.209** | `seq` | — | `hash, index-nested-loop` | 0 | 0 |
+| **`loss2`** | after | **1377.954** | `cost-ordered` | `[a,b,c]` | `hash, nested-loop` | 0 | 0 |
+| `wash` a=500 b=500 c=500 | before | 11.493 | `seq` | — | `hash, nested-loop` | 0 | 0 |
+| `wash` | after | 15.014 | `seq` | `[c,b,a]` (not reordered) | `hash, nested-loop` | 0 | 0 |
+
+- **The honest losing row is `loss2`:** the estimate picks `[a,b,c]` because `a` has 3
+  rows and `c` has 20000, but `a.k` carries a single-column index, so the old written
+  order got an `index-nested-loop` probe on step 2 and the new order rebuilds a hash
+  table over 20000 rows instead: **706.209 → 1377.954 ms (≈1.95× slower)** and step 2
+  falls from `index-nested-loop` to `nested-loop`. The estimate is row-count-only; it
+  does not know about index availability on the far side, which is the named limit.
+- **`wash` is declared a wash:** the plan value stays `seq`, the written order is kept
+  (`reordered: false`, reason `row-estimate-written-smaller`), and the ms difference
+  (11.493 → 15.014) is noise on equal-size tables; no claim is made there.
+- **The wins are not the claim.** `small-start` and `big` are faster (0.598 → 0.465,
+  4732.376 → 4560.325 ms) but the claim of this slice is that the estimate is
+  **observable** (`joinOrder.rows`, `joinOrder.chosen`, `joinOrder.reason`) and that it
+  drives the first step — not that the engine got faster. Slice 26 already measured the
+  join heuristic as within noise (small JOIN big N=200 0.4 → 0.5, N=4000 132.4 → 131.0).
+- `pagesTotal` and `pagesWritten` are 0 on every row (the fixture builds no secondary
+  index except `loss2`, where the index is on `a.k` and the benchmark does not flush
+  between runs).
+- One connectable order (a star: `c JOIN b ON b.k = c.k JOIN a ON a.k = c.k`) keeps
+  `plan: 'seq'` and reports `joinOrder.reason: 'one-connectable-order'`; a tie keeps
+  the written order; outer joins keep `seq`. All existing `plan` / `order` / `join` /
+  `joinKind` / `joinSteps` / `buildSide` / `builtSide` / `group` values are re-asserted
+  by name in `test/slice45.test.mjs`.
+
 ## Slice 44 — B-tree page split (a hot key's version chain no longer overflows one page)
 
 Shape: `t (id INT PRIMARY KEY, k INT, v INT)` with `rows` rows, `k = i % 20`; then `hot`

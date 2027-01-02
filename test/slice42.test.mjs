@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Database } from '../src/index.js';
+import { Database, PAGE_SIZE } from '../src/index.js';
 
 const fresh = (name) => join(mkdtempSync(join(tmpdir(), 'pgmvcc42-')), name + '.db');
 
@@ -40,10 +40,17 @@ test('slice 42: the != scan walks the index pages, so pagesVisited is at least t
   seed(db, 200);
   const pages = db.indexStats('t', 'g').pagesTotal;
   assert.ok(pages >= 1, 'the index image has at least one data page');
+  // Slice 44 re-derivation: the page count is read from the image header
+  // (which a split rewrites), not from a constant; the scan must still walk
+  // every data page plus the header page.
+  const buf = readFileSync(db.indexPath('t', 'g'));
+  const hdr = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
+  assert.equal(hdr.pages, pages, 'the header page count matches indexStats');
   const before = db.pagesVisited;
   db.query('SELECT g FROM t WHERE g != 7');
   const visited = db.pagesVisited - before;
   assert.ok(visited >= pages, `pagesVisited ${visited} >= pagesTotal ${pages}`);
+  assert.ok(visited >= 1 + pages, `the scan reads the header page too: ${visited} >= 1 + ${pages}`);
   db.close();
 });
 

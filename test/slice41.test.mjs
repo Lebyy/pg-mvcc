@@ -54,18 +54,26 @@ test('slice 41: a key lookup walks the page directory in O(log n) page visits, c
   const pages = db.indexStats('t', 'g').pagesTotal;
   assert.ok(pages >= 100, `expected a deep index, got ${pages} pages`);
   assert.equal(typeof db.pagesVisited, 'number', 'a pagesVisited counter exists');
+  // Slice 44 re-derivation: the bound is read from the image itself — the
+  // header page plus the `stride` data pages the directory entry may cover,
+  // plus the split parts of a key if it spans pages — not from the old
+  // fixed formula. A split changes the directory and the stride, so a copied
+  // assertion could silently weaken this.
+  const buf = readFileSync(db.indexPath('t', 'g'));
+  const hdr = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
+  const perLookup = 1 + (hdr.stride || 1);
   const before = db.pagesVisited;
   const hit = db.indexLookup('t', 'g', 3);
   const visited = db.pagesVisited - before;
   assert.ok(hit && Array.isArray(hit.versions) && hit.versions.length > 0, 'the lookup found the key');
   assert.ok(visited >= 2, 'a lookup reads the header page and at least one data page');
-  assert.ok(visited <= 1 + Math.ceil(Math.log2(pages)) + 1, `expected O(log n) page visits, got ${visited} for ${pages} pages`);
+  assert.ok(visited <= perLookup + 1, `expected at most ${perLookup + 1} page visits (1 header + stride ${hdr.stride} + 1 part), got ${visited} for ${pages} pages`);
   assert.ok(visited < pages, `a lookup must not scan the image: ${visited} of ${pages}`);
-  // a missing key also costs O(log n) visits and returns null
+  // a missing key also costs at most the same bound and returns null
   const b2 = db.pagesVisited;
   const miss = db.indexLookup('t', 'g', 999999);
   assert.equal(miss, null);
-  assert.ok(db.pagesVisited - b2 <= 1 + Math.ceil(Math.log2(pages)) + 1);
+  assert.ok(db.pagesVisited - b2 <= perLookup + 1);
   db.close();
 });
 

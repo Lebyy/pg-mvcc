@@ -579,6 +579,40 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 44 — B-tree page split (a hot key's version chain no longer overflows one page)
+
+Shape: `t (id INT PRIMARY KEY, k INT, v INT)` with `rows` rows, `k = i % 20`; then `hot`
+more rows inserted with the **same** key `7`, so that one key's version chain grows. The
+measured operation is the insert batch plus the index flush, and the reload that follows it.
+`before` = `e315351` (slice 43), `after` = the slice-44 commit, each in its **own** Node
+process, **7 runs, median**. Node v24.22.3, arm64, macOS 27.2.1.
+
+| rows / hot | Side | ms (median) | pagesTotal | pagesWritten | keys after reload | found of 20 |
+|---|---|---|---|---|---|---|
+| 400 / 600 | before `e315351` | 105.161 | 11 | 11 | 20 | **19** (one key lost) |
+| 400 / 600 | after | 109.112 | 22 | 22 | 20 | **20** |
+| 200 / 60 | before `e315351` | 28.998 | 6 | 6 | 20 | 20 |
+| 200 / 60 | after | 28.138 | 6 | 6 | 20 | 20 |
+| 1000 / 900 | before `e315351` | **throws on reload** | — | — | — | — |
+| 1000 / 900 | after | 263.788 | 37 | 37 | 20 | **20** |
+
+- **The honest losing row is the 400/600 one on ms:** 105.161 → 109.112 ms (+3.8%, within
+  noise on this machine) while the page count **doubles** (11 → 22) and `pagesWritten`
+  doubles with it (11 → 22) — the split writes more pages because the key's chain now spans
+  them. The claim is **not** ms; it is that no data page exceeds the slot capacity and every
+  key survives a reload.
+- **The 1000/900 `before` row is a hard failure, not a slow row:** the old image truncates the
+  slot frame at the page boundary, the JSON parse throws on reload, and the key set is gone
+  (`SyntaxError: Unexpected non-whitespace character after JSON at position 35` in
+  `Database._slotEntries`). That is the same defect the fail-before recorded on `e315351`.
+- **The 200/60 row does not split** (6 pages both sides): below the slot budget the split
+  code is a no-op and the numbers are within noise (28.998 → 28.138 ms).
+- **What this does NOT claim:** no B-tree node merge on delete is *not* needed to shrink the
+  image — `db.vacuum()` + `db.checkpoint()` already shrinks it (measured in
+  `test/slice44.test.mjs`: 12 → 5 pages after 400 superseded versions are dropped), and
+  `DELETE` alone leaves the tombstone as the newest version so the chain length is unchanged.
+  No planner, no join ordering.
+
 ## Slice 43 — a covering read for joins (the probe side stops fetching heap rows)
 
 Before: commit `bc2a709` (slice 42) — an `index-nested-loop` join probed the

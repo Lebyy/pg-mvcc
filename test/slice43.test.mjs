@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Database } from '../src/index.js';
+import { Database, PAGE_SIZE } from '../src/index.js';
 
 const fresh = (name) => join(mkdtempSync(join(tmpdir(), 'pgmvcc43-')), name + '.db');
 
@@ -60,9 +60,18 @@ test('slice 43: the covering join returns the same row set and order as the inde
 test('slice 43: the covering probe walks index pages (pagesVisited > 0), it does not claim a seek', () => {
   const db = Database.open(fresh('pages'));
   seed(db);
+  // Slice 44 re-derivation: a covering probe walks the directory page and
+  // the data page(s) for each distinct probe key. The stride comes from the
+  // image header, so a split that changes the directory is reflected here.
+  const buf = readFileSync(db.indexPath('b', 'k'));
+  const hdr = JSON.parse(buf.subarray(0, PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '').trim());
+  const distinct = new Set(db.query('SELECT DISTINCT a.k FROM a JOIN b ON a.k = b.k').map((r) => r['a.k'])).size;
   const before = db.pagesVisited;
   db.query('SELECT a.id, b.k FROM a JOIN b ON a.k = b.k');
-  assert.ok(db.pagesVisited - before > 0, 'the probe counts the index pages it visits');
+  const visited = db.pagesVisited - before;
+  assert.ok(visited > 0, 'the probe counts the index pages it visits');
+  assert.ok(visited >= distinct, `one header read per distinct probe key at least: ${visited} >= ${distinct}`);
+  assert.ok(visited <= distinct * (1 + (hdr.stride || 1)), `at most header + stride pages per key: ${visited} <= ${distinct} x ${1 + (hdr.stride || 1)}`);
   db.close();
 });
 

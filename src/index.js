@@ -1154,10 +1154,18 @@ class KeyIndex {
     this.hasNull = false;
     this.nullCount = 0;
     for (const e of entries) {
-      const tuples = e.versions.map((v) => ({ table: this.tbl.name, xmin: v.xmin, xmax: v.xmax, values: v.values }));
-      this.byKey.set(this._mapKey(e.key), tuples);
-      this.keys.push(e.key);
-      if (e.key === null || e.key === undefined) { this.hasNull = true; this.nullCount++; }
+      // Slice 44: a key whose version chain is too large for one page is
+      // written as consecutive parts (part/of). Parts arrive in page order,
+      // so appending keeps the chain in its original order.
+      const mk = this._mapKey(e.key);
+      let tuples = this.byKey.get(mk);
+      if (!tuples) {
+        tuples = [];
+        this.byKey.set(mk, tuples);
+        this.keys.push(e.key);
+        if (e.key === null || e.key === undefined) { this.hasNull = true; this.nullCount++; }
+      }
+      for (const v of e.versions) tuples.push({ table: this.tbl.name, xmin: v.xmin, xmax: v.xmax, values: v.values });
     }
     this.keys.sort(compareKey);
     this.nullIndex = this.keys.indexOf(null);
@@ -2847,11 +2855,38 @@ export class Database {
       try { entries = this._slotEntries(text); } catch { continue; }
       for (const e of entries) {
         const c = compareKey(e.key, key);
-        if (c === 0) return e;
+        if (c === 0) {
+          // Slice 44: a key split across pages is stored as parts; the page
+          // the directory pointed at holds only one of them, so gather the
+          // rest (counted in pagesVisited) and return the whole slot.
+          if (e.part && e.of > 1) return this._gatherParts(buf, header, key, e.of);
+          return e;
+        }
         if (c > 0) break;
       }
     }
     return null;
+  }
+
+  // Slice 44: read every part of a split key in page order and merge the
+  // chains back into one slot. Every page read is counted in pagesVisited.
+  _gatherParts(buf, header, key, of) {
+    const pages = header.pages || 0;
+    let out = null;
+    for (let p = 0; p < pages; p++) {
+      const off = (p + 1) * PAGE_SIZE;
+      if (off + PAGE_SIZE > buf.length) break;
+      this.pagesVisited += 1;
+      const text = buf.subarray(off, off + PAGE_SIZE).toString('utf8').replace(/\u0000+$/, '');
+      let entries;
+      try { entries = this._slotEntries(text); } catch { continue; }
+      for (const e of entries) {
+        if (compareKey(e.key, key) !== 0) continue;
+        if (!out) out = { key: e.key, part: 1, of, versions: [] };
+        for (const v of e.versions) out.versions.push(v);
+      }
+    }
+    return out;
   }
 
   // Index facts for tests and diagnostics: where the entries came from, how
@@ -2954,13 +2989,62 @@ export class Database {
       size = 0;
     };
     for (const e of idx.entries()) {
-      const sz = JSON.stringify(e).length + 1;
-      if (size + sz > SLOT_BUDGET - 200 && slots.length > 0) flush();
-      slots.push(e);
-      size += sz;
+      for (const part of this._splitSlot(e)) {
+        const sz = JSON.stringify(part).length + 1;
+        if (size + sz > SLOT_BUDGET - 200 && slots.length > 0) flush();
+        slots.push(part);
+        size += sz;
+      }
     }
     flush();
     return chunks;
+  }
+
+  // Slice 44: consecutive split parts of one key become one entry again.
+  // Parts are written in page order and carry part/of, so merging them
+  // restores the original key set and the original version-chain order.
+  _mergeSlots(entries) {
+    const out = [];
+    for (const e of entries) {
+      if (e && e.part && e.of && e.of > 1) {
+        const last = out[out.length - 1];
+        if (last && last._parts && last.key === e.key && last._parts === e.of) {
+          for (const v of e.versions) last.versions.push(v);
+        } else {
+          out.push({ key: e.key, versions: e.versions.slice(), _parts: e.of, _got: 1 });
+        }
+      } else {
+        out.push({ key: e.key, versions: e.versions });
+      }
+    }
+    for (const e of out) delete e._parts;
+    return out;
+  }
+
+  // Slice 44: one key's slot frame may be larger than a page when its version
+  // chain is long (a hot key). Split the chain into consecutive parts that
+  // each fit the page budget, tagged `part`/`of`; a single part is emitted
+  // exactly as before, so the bytes of an unsplit entry are unchanged.
+  _splitSlot(e) {
+    const limit = SLOT_BUDGET - 200;
+    const base = JSON.stringify({ key: e.key, versions: [] }).length;
+    if (base + e.versions.reduce((n, v) => n + JSON.stringify(v).length + 1, 0) <= limit) return [e];
+    const parts = [];
+    let cur = [];
+    let size = base;
+    for (const v of e.versions) {
+      const vs = JSON.stringify(v).length + 1;
+      if (cur.length && size + vs > limit) {
+        parts.push(cur);
+        cur = [];
+        size = base;
+      }
+      cur.push(v);
+      size += vs;
+    }
+    if (cur.length) parts.push(cur);
+    if (parts.length <= 1) return [e];
+    return parts.map((versions, i) => ({ key: e.key, part: i + 1, of: parts.length, versions }));
   }
 
   // Slice 41: the page directory — the first key of every data page, in key
@@ -3004,10 +3088,13 @@ export class Database {
     // counting from `idx` would write a header with keys: 0.
     let keys = 0;
     let versions = 0;
+    const allEntries = [];
     for (const c of chunks) {
       if (!c) continue;
-      for (const e of this._slotEntries(c)) { keys += 1; versions += (e.versions ? e.versions.length : 1); }
+      for (const e of this._slotEntries(c)) allEntries.push(e);
     }
+    keys = this._mergeSlots(allEntries).length;
+    for (const e of allEntries) versions += (e.versions ? e.versions.length : 1);
     const { dir, stride } = this._indexDir(chunks);
     const header = JSON.stringify({
       format: INDEX_FORMAT, pageFormat: SLOT_MAGIC, table, pk: idx.pk, ...(col ? { key: idx.composite ? idx.keyCols.map((c) => tbl.columns[c].name) : col } : {}), appliedLsn: lsn,
@@ -3105,8 +3192,9 @@ export class Database {
           if (!chunk) continue;
           try { entries.push(...this._slotEntries(chunk)); } catch { return false; }
         }
-        if (entries.length !== header.keys) return false;
-        idx.load(entries);
+        const merged = this._mergeSlots(entries);
+        if (merged.length !== header.keys) return false;
+        idx.load(merged);
         this.indexRepaired.set(slot, { pagesRepaired: 0, pagesTotal: chunks.length });
         this.indexWrites.set(slot, { pagesWritten: 0, pagesTotal: chunks.length });
         return true;
@@ -3130,8 +3218,9 @@ export class Database {
         if (!chunks[p]) continue;
         entries.push(...this._slotEntries(chunks[p]));
       }
-      if (entries.length !== header.keys) return false;
-      idx.load(entries);
+      const merged = this._mergeSlots(entries);
+      if (merged.length !== header.keys) return false;
+      idx.load(merged);
       this.indexRepaired.set(slot, { pagesRepaired, pagesTotal: chunks.length });
       this.indexWrites.set(slot, { pagesWritten: pagesRepaired, pagesTotal: chunks.length });
       return true;
@@ -3146,7 +3235,7 @@ export class Database {
         if (!chunks[p]) continue;
         entries.push(...this._slotEntries(chunks[p]));
       }
-      idx.load(entries);
+      idx.load(this._mergeSlots(entries));
       this.indexReplayed.set(slot, 1);
       this.indexRepaired.set(slot, { pagesRepaired: 0, pagesTotal: chunks.length });
       this.indexWrites.set(slot, { pagesWritten: pages, pagesTotal: chunks.length });
@@ -3168,8 +3257,9 @@ export class Database {
       if (!chunk) continue;
       entries.push(...this._slotEntries(chunk));
     }
-    if (entries.length !== header.keys) return false;
-    idx.load(entries);
+    const merged = this._mergeSlots(entries);
+    if (merged.length !== header.keys) return false;
+    idx.load(merged);
     this.indexRepaired.set(slot, { pagesRepaired: 0, pagesTotal: header.pages });
     this.indexWrites.set(slot, { pagesWritten: 0, pagesTotal: header.pages });
     return true;

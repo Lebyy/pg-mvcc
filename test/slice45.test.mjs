@@ -98,12 +98,15 @@ test('slice 45: the estimate picks the worse order when the written order probes
   const db = Database.open(fresh('loss'));
   seed(db);
   // a.k is indexed, c.k is not. In written order c-b-a, step 2 probes a's
-  // index (index-nested-loop); after the reorder a-b-c, step 2 is a full
-  // nested-loop scan of the 120-row c table per accumulated row.
+  // index (index-nested-loop); the slice-45 row-count estimate reordered to
+  // a-b-c and paid a full nested-loop scan of the 120-row c table instead.
+  // Slice 46's cost model prices the index probe and keeps the written
+  // order, so the loss shape now reports 'seq' with step 2 probing the index.
   db.exec('CREATE INDEX ON a (k)');
   const written = db.explain(Q);
-  assert.equal(written.plan, 'cost-ordered');
-  assert.deepEqual(written.joinSteps, ['hash', 'nested-loop']);
+  assert.equal(written.plan, 'seq');
+  assert.equal(written.joinOrder.reordered, false);
+  assert.deepEqual(written.joinSteps, ['hash', 'index-nested-loop']);
   const rows = db.query(Q);
   assert.equal(rows.length, 1200);
   db.close();

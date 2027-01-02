@@ -579,6 +579,57 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 46 — the cost model: per-step price with an index-probe term (`joinOrder.cost`)
+
+Shape: the same three-table INNER chain as slice 45 (`c JOIN b ON b.k = c.k JOIN a ON
+b.k = a.k`). `before` = `94b1c8d` (slice 45, row-count estimate only), `after` = the
+slice-46 commit, each side in its **own** Node process, **7 runs, median**. Node
+v24.22.3, arm64, macOS 27.2.1.
+
+The model prices each order as `r0 + r1 + (r0*r1) * (probe ? 1 : r2)` — step 1 is the
+hash over the first two sides, step 2 scans the third side once per accumulated row
+unless that side's ON column carries a single-column secondary index, in which case the
+probe costs one row. Both prices are exposed as `joinOrder.cost`.
+
+| shape | Side | ms (median) | plan | chosen | reason | cost written / reversed | steps |
+|---|---|---|---|---|---|---|---|
+| `small-start` a=3 b=30 c=120 | before `94b1c8d` | 0.641 | `cost-ordered` | `[a,b,c]` | `row-estimate` | — | `hash, nested-loop` |
+| `small-start` | after | 0.471 | `cost-ordered` | `[a,b,c]` | `cost-model` | 10950 / 10833 | `hash, nested-loop` |
+| `big` a=200 b=2000 c=20000 | before | 5005.797 | `cost-ordered` | `[a,b,c]` | `row-estimate` | — | `hash, nested-loop` |
+| `big` | after | 5058.554 | `cost-ordered` | `[a,b,c]` | `cost-model` | 8000022000 / 8000002200 | `hash, nested-loop` |
+| **`loss2` a=3 b=30 c=20000, index on `a.k`** | before | **1386.157** | `cost-ordered` | `[a,b,c]` | `row-estimate` | — | `hash, nested-loop` |
+| **`loss2`** | after | **1531.526** | `seq` | `[c,b,a]` (kept) | `cost-model-written-cheaper` | 620030 / 1800033 | `hash, index-nested-loop` |
+| `wash` a=500 b=500 c=500 | before | 20.406 | `seq` | `[c,b,a]` (kept) | `row-estimate-written-smaller` | — | `hash, nested-loop` |
+| `wash` | after | 23.462 | `seq` | `[c,b,a]` (kept) | `cost-model-tie` | 125001000 / 125001000 | `hash, nested-loop` |
+
+- **What the slice fixes is the choice, not the ms.** On `loss2` the row-count rule
+  picked `[a,b,c]` (a 3-row `a` end) and paid a full nested-loop scan of the 20000-row
+  `c`; the cost model prices `a.k`'s index (`reversed = 1800033` vs `written =
+  620030`), keeps the written order, and step 2 becomes `index-nested-loop` again — the
+  plan slice 44 had before the estimate existed. `reversedCost < writtenCost` is false,
+  so `reordered` stays false and `plan` stays `seq` (no new plan value: the plan did
+  not change, only which order it belongs to).
+- **Honest loss in ms: `loss2` after is 1531.526 vs before 1386.157, and still slower
+  than slice 44's 706.209 for the same `index-nested-loop` plan.** Cause measured: the
+  slice-45 estimate counts every side with a full `_rows` scan on every query, and a
+  standalone count of the 20000-row `c` costs ~1701 ms in a fresh process; the same
+  plan measured 885 ms median on `6b8d391` (slice 44), 1743 ms on `94b1c8d` (slice 45)
+  and 1603 ms on this tree. So the ms here is dominated by the estimate's own counting,
+  not by the join, and it is present on **both** sides of the before/after column. The
+  cost model fixed the plan; it did not make the query faster. Re-runs of the `after`
+  `loss2` row: 1539.054, 1443.398, 2160.313 ms; `before` re-run 1528.669 ms — the ms
+  difference is noise, the plan change is not.
+- **`wash` is a wash:** both orders price at 125001000, the written order is kept, the
+  reason is `cost-model-tie`, and 20.406 → 23.462 ms is noise.
+- `pagesTotal` / `pagesWritten` are 0 on every row (no flush between runs).
+- **Negative case:** a star chain (`c JOIN b ON b.k = c.k JOIN a ON a.k = c.k`) has
+  only one connectable order and keeps `plan: 'seq'` and `reason:
+  'one-connectable-order'` with **no** `cost` field — `test/slice46.test.mjs` pins it.
+  A chain with no secondary index anywhere prices to the slice-45 rule (smaller end
+  starts), and a tie keeps the written order. Every existing `plan` / `order` / `join`
+  / `joinKind` / `joinSteps` / `buildSide` / `builtSide` / `group` value is re-asserted
+  by name in `test/slice46.test.mjs`.
+
 ## Slice 45 — first-step join order from a row-count estimate (`explain().plan` reports `cost-ordered`)
 
 Shape: a three-table INNER chain `a JOIN b ON b.k = a.k JOIN c ON c.k = b.k` (written order

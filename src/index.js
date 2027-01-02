@@ -263,13 +263,36 @@ function joinOrderOf(st, db) {
     return info;
   }
   // two connectable orders: written [s0,s1,s2] and reversed [s2,s1,s0].
-  // Pick the end with the smaller row estimate; a tie keeps written.
-  if (rows[2].rows < rows[0].rows) {
+  // Slice 46: price both orders per step instead of comparing only the two
+  // end row counts. Step 1 is the hash build+probe over the first two sides
+  // (r0 + r1). Step 2 scans the third side once per accumulated row, unless
+  // that side's ON column carries a single-column secondary index, in which
+  // case the probe reads one row per accumulated row. This is the named
+  // cause of the slice-45 `loss2` row: the row-count estimate could not see
+  // that the written order was probing an index. No selectivity, no cost for
+  // step 1's index path (step 1 is a hash on both orders here).
+  const revJoins = [
+    { table: s1.table, alias: s1.alias, kind: s1.kind, on: s2.on },
+    { table: s0.table, alias: s0.alias, kind: s0.kind, on: s1.on },
+  ];
+  const revSt = { table: s2.table, alias: s2.alias, join: revJoins[0], joins: revJoins };
+  const price = (base, baseJoins, r0, r1, r2) => {
+    const step1 = r0 + r1;
+    const acc = r0 * r1;
+    const probe = stepProbeColumn(db, base, baseJoins, 1);
+    return step1 + acc * (probe ? 1 : r2);
+  };
+  const writtenCost = price(s0, joins, rows[0].rows, rows[1].rows, rows[2].rows);
+  const reversedCost = price(s2, revJoins, rows[2].rows, rows[1].rows, rows[0].rows);
+  info.cost = { written: writtenCost, reversed: reversedCost };
+  if (reversedCost < writtenCost) {
     info.chosen = [s2.qual, s1.qual, s0.qual];
     info.reordered = true;
-    info.reason = 'row-estimate';
+    info.reason = 'cost-model';
+  } else if (reversedCost === writtenCost) {
+    info.reason = 'cost-model-tie';
   } else {
-    info.reason = 'row-estimate-written-smaller';
+    info.reason = 'cost-model-written-cheaper';
   }
   return info;
 }

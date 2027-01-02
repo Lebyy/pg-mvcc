@@ -237,21 +237,42 @@ function joinOrderOf(st, db) {
     return hits.length === 1 ? hits[0] : null;
   };
   // Slice 47: estimate from the index count path, not a full heap scan.
-  // `snap._rows(table, null)` materialised every tuple on every call — three
-  // times per explain, which cost more than the join it was planning. The
-  // duck-typed statement must carry `limit: null` (and no join/group/order)
-  // or `indexCountOf` returns null silently. A table with no primary key
-  // still has no working index path: fall back to the heap scan.
+  // Slice 48: an equality on one INDEXED column of this side selects a
+  // narrower row count than the whole chain — push it into the count so the
+  // estimator sees the same WHERE the executor will. A predicate on an
+  // unindexed column (or a non-equality) leaves the count at the full
+  // chain; never a silent zero. Pushdown is only safe when every join is
+  // INNER, the same rule the executor uses, or a NULL-filled outer row
+  // would be counted as filtered.
+  const pushDown = sides.every((x) => x.kind === null || x.kind === 'inner');
   const count = (x) => {
     const snap = new Snapshot(db, db.nextXid, db.committed);
     try {
       const tbl = db.tables.get(x.table);
+      // Slice 48: only an equality on a single indexed column narrows the
+      // estimate. A predicate on an unindexed column, or a non-equality,
+      // leaves the count at the full chain (never falls to a heap-filtered
+      // 0 or a partial count the model has no index path for).
+      const pkName = tbl && tbl.columns.find((c) => c.pk)?.name;
+      const indexed = (c) => pkName === c || ((tbl.secondary || []).includes(c));
+      let mine = [];
+      if (pushDown) {
+        for (const w of st.where || []) {
+          const src = sideOf(w.col);
+          if (!src || src !== x) continue;
+          const c = w.col.includes('.') ? w.col.slice(w.col.indexOf('.') + 1) : w.col;
+          if (w.op !== 'eq' || !indexed(c)) continue;
+          mine.push({ col: c, op: w.op, value: w.value });
+        }
+      }
+      const w = mine.length ? mine : null;
       const ic = tbl && indexCountOf({
         projections: [{ kind: 'agg', fn: 'COUNT', col: null }],
         limit: null,
+        where: w,
       }, tbl);
-      if (ic) return snap._indexCount(x.table, ic.col, null);
-      return snap._rows(x.table, null).length;
+      if (ic) return snap._indexCount(x.table, ic.col, w);
+      return snap._rows(x.table, w).length;
     } finally {
       snap.close();
     }

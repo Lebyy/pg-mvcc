@@ -579,6 +579,47 @@ Reading the table honestly:
 - No sixth plan value: the merge reuses `'index-limit-merge'`; a declined
   shape reports `'top-n'`. The five/six order values are unchanged.
 
+## Slice 48 — the estimate is selective: an equality on an indexed column is counted, not the whole chain
+
+Shape: three INNER tables, `a` 3000 rows with a unique `k` and a single-column index on
+`a.k`, `b` 30 rows, `c` 1000 rows (no index on `c.k`). Query:
+`SELECT c.id, b.id, a.id FROM c JOIN b ON b.k = c.k JOIN a ON b.k = a.k WHERE a.k = 7`.
+`before` = `356ec82` (slice 47: the estimate counts the whole index version chain with no
+predicate), `after` = the slice-48 commit. Each side in its **own** Node process, warm-up
+then **median**; `explain()` runs 21 times and `query` 21 times. Node v24.22.3, arm64,
+macOS 27.2.1.
+
+`joinOrderOf`'s `count(x)` now pushes the side's **single-column equality** predicates into
+`indexCountOf`'s `where`, so the side whose WHERE selects one key is counted as **1** row
+instead of its full 3000-row chain. Only an equality on an indexed column narrows: a
+predicate on an unindexed column (or a non-equality) leaves the full-chain count, never a
+silent 0.
+
+| shape | Side | `explain` ms (median) | `query` ms (median) | rows est (c, b, a) | cost written / reversed | plan | chosen |
+|---|---|---|---|---|---|---|---|
+| **selective: a=3000, b=30, c=1000, `WHERE a.k = 7`** | before `356ec82` | 0.388 | 5.802 | 1000, 30, **3000** | 31030 / 90003030 | `seq` | `c, b, a` |
+| **selective** | after | **0.274** | **5.506** | 1000, 30, **1** | 31030 / **30031** | **`cost-ordered`** | **`a, b, c`** |
+| `loss2` a=3 b=30 c=20000, no WHERE | before | 3.044 | 720.745 | 20000, 30, 3 | 620030 / 1800033 | `seq` | `c, b, a` |
+| `loss2` | after | 2.596 | 697.046 | 20000, 30, 3 | 620030 / 1800033 | `seq` | `c, b, a` |
+| `small` a=3 b=30 c=120, no WHERE | before | 0.051 | 0.144 | 120, 30, 3 | 3750 / 10833 | `seq` | `c, b, a` |
+| `small` | after | 0.076 | 0.143 | 120, 30, 3 | 3750 / 10833 | `seq` | `c, b, a` |
+
+- **The win is the estimate and the order, not the ms.** With `a.k` indexed the count for
+  `a` drops 3000 → 1, the reversed price drops 90003030 → 30031 and beats the written
+  31030, so `explain().plan` becomes `'cost-ordered'` and the chain is walked `a, b, c`.
+  `lost2` and `small` (no WHERE) are **unchanged by name** — same rows, same cost pair,
+  same `reason` (`cost-model-written-cheaper`), same `plan` and `joinSteps` — and the
+  `WHERE` query gets the same 1-row result as before (`query` rows equal).
+- **A predicate on an unindexed column leaves the full count.** `WHERE a.v = 3` (a.v not
+  indexed) keeps `a` at 3000 and the written order (`plan` `seq`, cost 31030 / 90003030);
+  `WHERE c.k = 7` (c.k not indexed) keeps `c` at 1000. That is the negative case the
+  slice's test pins: the estimate falls back to the full chain, not to 0.
+- **Honest loss rows: none on this shape, and the tiny shapes got faster, not slower.**
+  The tiny row `a=3000, b=3, c=3` (`WHERE a.k = 7`) measured `explain` 0.264 → 0.078 ms and
+  `query` 0.189 → 0.049 ms — both under 0.3 ms and inside the noise; no shape measured a
+  regression on ms. The claim is the estimate number and the order it picked.
+- `pagesTotal` / `pagesWritten` are 0 on every row (no flush between runs).
+
 ## Slice 47 — the estimator reads the index instead of the heap (the numbers are the contract, not the ms)
 
 Shape: the slice-45/46 `loss2` chain (`a` 3 rows, `b` 30 rows, `c` 20000 rows, index on
